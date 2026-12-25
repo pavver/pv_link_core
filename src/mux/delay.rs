@@ -275,14 +275,34 @@ mod tests {
     }
 
     #[test]
-    fn an_ack_takes_the_sample_of_the_chunk_it_completes() {
+    fn an_ack_takes_no_sample_until_it_completes_a_chunk() {
         let mut w = DelayWindow::new(1 << 20, MSS);
         let start = w.window();
         w.on_sent(10, at(0));
         w.on_sent(10, at(5));
-        w.on_ack(10, 100_000, at(20));
-        // First sample: no queuing yet, slow start adds the 10 bytes.
-        assert_eq!(w.window(), start + 10);
+        w.on_ack(5, 100_000, at(20));
+        assert_eq!(w.window(), start);
+        // The first chunk is complete: its sample is the first, so no queue; slow start
+        // adds the 5 bytes.
+        w.on_ack(5, 100_000, at(21));
+        assert_eq!(w.window(), start + 5);
+    }
+
+    #[test]
+    fn an_ack_of_several_chunks_times_the_newest() {
+        let mut w = DelayWindow::new(1 << 20, MSS);
+        round_trip(&mut w, 0, 20);
+        // Each time two chunks 50 ms apart, both acknowledged 20 ms after the second: the
+        // round trip is 20 ms. Timed from the first (70 ms), four in a row would read as a
+        // 50 ms queue over the 20 ms base and the window would shrink.
+        let mut window = Vec::new();
+        for t in [1000, 2000, 3000, 4000] {
+            w.on_sent(1000, at(t));
+            w.on_sent(1000, at(t + 50));
+            w.on_ack(2000, 100_000, at(t + 70));
+            window.push(w.window());
+        }
+        assert!(window[3] > window[2], "{window:?}");
     }
 
     #[test]

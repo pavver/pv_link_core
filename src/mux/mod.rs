@@ -9,9 +9,10 @@
 //! The window adapts to the measured queuing delay ([`delay`]) and never exceeds
 //! the configured one.
 //!
-//! The mux wakes nobody. Its adapter wakes its writer after every call except
-//! [`Mux::next_chunk`], and wakes senders waiting for room after [`Mux::next_chunk`],
-//! [`Mux::begin_close`] and [`Mux::shutdown`].
+//! The mux wakes nobody. Its adapter wakes its writer after each call that changed the mux:
+//! a queued push, a queued control frame, counted received bytes, an accepted
+//! acknowledgement, closing and shutdown. It wakes senders waiting for room after a
+//! [`Chunk::Data`], closing and shutdown.
 
 mod delay;
 
@@ -32,6 +33,29 @@ pub enum Push {
     Queued,
     /// Its level is full; the message comes back to be pushed again later.
     Full(Message),
+}
+
+/// A plaintext chunk to write.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Chunk {
+    /// A control frame or a `WindowUpdate`: it frees no room in a level.
+    Control(Vec<u8>),
+    /// A chunk of a queued message: its level has room for one more chunk.
+    Data(Vec<u8>),
+}
+
+impl Chunk {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Control(bytes) | Self::Data(bytes) => bytes,
+        }
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Control(bytes) | Self::Data(bytes) => bytes,
+        }
+    }
 }
 
 /// A queued message and how much of it has gone out.
@@ -130,12 +154,13 @@ impl Mux {
     }
 
     /// Account `len` received payload bytes of a flow controlled chunk; they are acknowledged
-    /// with the next `WindowUpdate`.
-    pub fn record_received(&mut self, len: usize) {
-        if self.closed {
-            return;
+    /// with the next `WindowUpdate`. `false` when nothing was counted (no bytes, or shut down).
+    pub fn record_received(&mut self, len: usize) -> bool {
+        if len == 0 || self.closed {
+            return false;
         }
         self.pending_ack = self.pending_ack.saturating_add(len as u64);
+        true
     }
 
     /// The peer acknowledged `len` payload bytes of flow controlled chunks at `now`.
@@ -155,21 +180,21 @@ impl Mux {
 
     /// Next plaintext chunk to write at `now`: control frames, then `WindowUpdate`,
     /// then WFQ over the levels.
-    pub fn next_chunk(&mut self, now: Timestamp) -> Option<Vec<u8>> {
+    pub fn next_chunk(&mut self, now: Timestamp) -> Option<Chunk> {
         if self.closed {
             return None;
         }
         if let Some(control) = self.control.pop_front() {
-            return Some(control);
+            return Some(Chunk::Control(control));
         }
         if self.pending_ack > 0 {
             let ack = u32::try_from(self.pending_ack).unwrap_or(u32::MAX);
             self.pending_ack -= u64::from(ack);
             let header = ChunkHeader::new(ChunkKind::WindowUpdate, Priority::RealTime, 0, true);
-            return Some(encode_chunk(&header, &ack.to_le_bytes()));
+            return Some(Chunk::Control(encode_chunk(&header, &ack.to_le_bytes())));
         }
         let level = self.pick_level()?;
-        self.cut(level, now)
+        self.cut(level, now).map(Chunk::Data)
     }
 
     /// Cut the next chunk of the first message of `level` and account for it.
@@ -302,7 +327,7 @@ mod tests {
     fn drain(mux: &mut Mux) -> Result<Vec<ChunkHeader>, Error> {
         let mut out = Vec::new();
         while let Some(chunk) = mux.next_chunk(NOW) {
-            out.push(ChunkHeader::parse(&chunk)?.0);
+            out.push(ChunkHeader::parse(chunk.bytes())?.0);
         }
         Ok(out)
     }
@@ -411,7 +436,7 @@ mod tests {
         let mut r = Reassembler::new(1 << 20, 8);
         let mut out = Vec::new();
         while let Some(chunk) = mux.next_chunk(NOW) {
-            let (h, p) = ChunkHeader::parse(&chunk)?;
+            let (h, p) = ChunkHeader::parse(chunk.bytes())?;
             if let Some(Assembled::Message(Message { payload, .. })) = r.feed(h, p)? {
                 out.push(payload);
             }
@@ -476,7 +501,7 @@ mod tests {
         let chunk = mux
             .next_chunk(NOW)
             .ok_or_else(|| Error::Protocol("missing ack".into()))?;
-        let (header, payload) = ChunkHeader::parse(&chunk)?;
+        let (header, payload) = ChunkHeader::parse(chunk.bytes())?;
         assert_eq!(header.kind, ChunkKind::WindowUpdate);
         assert_eq!(payload, 16u32.to_le_bytes());
         assert_eq!(drain(&mut mux)?[0].kind, ChunkKind::Event);
@@ -656,5 +681,28 @@ mod tests {
         mux.release(40, Timestamp::from_micros(20_000))?;
         assert!(mux.release(1, NOW).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn only_data_chunks_free_room_in_a_level() -> Result<(), Error> {
+        let mut mux = Mux::new(4, 100, 1 << 20, 0);
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 4])?;
+        mux.send_control(ChunkKind::Pong, 0, &[0])?;
+        assert!(mux.record_received(5));
+        let kinds: Vec<bool> = core::iter::from_fn(|| mux.next_chunk(NOW))
+            .map(|c| matches!(c, Chunk::Data(_)))
+            .collect();
+        // Pong, then WindowUpdate, then the event.
+        assert_eq!(kinds, [false, false, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn only_received_bytes_of_an_open_mux_are_counted() {
+        let mut mux = Mux::new(4, 100, 1 << 20, 0);
+        assert!(!mux.record_received(0));
+        assert!(mux.record_received(1));
+        mux.shutdown();
+        assert!(!mux.record_received(1));
     }
 }
