@@ -81,3 +81,52 @@ impl CloseReason {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_reasons_keep_their_wire_codes() {
+        let reasons = [
+            (0, CloseReason::Normal),
+            (1, CloseReason::Replaced),
+            (2, CloseReason::Shutdown),
+            (3, CloseReason::ProtocolError),
+            (4, CloseReason::Revoked),
+            (5, CloseReason::Timeout),
+        ];
+        for (code, reason) in reasons {
+            assert_eq!(reason as u8, code);
+            assert_eq!(CloseReason::from_u8(code), reason);
+        }
+        assert_eq!(CloseReason::from_u8(6), CloseReason::Normal);
+        assert_eq!(CloseReason::from_u8(255), CloseReason::Normal);
+    }
+
+    #[test]
+    fn error_codes_keep_their_wire_codes() {
+        assert_eq!(ErrorCode::from_u8(1), Some(ErrorCode::MessageTooLarge));
+        assert_eq!(ErrorCode::from_u8(2), Some(ErrorCode::Unavailable));
+        assert_eq!(ErrorCode::MessageTooLarge as u8, 1);
+        assert_eq!(ErrorCode::Unavailable as u8, 2);
+        for code in [0, 3, 255] {
+            assert_eq!(ErrorCode::from_u8(code), None);
+        }
+    }
+
+    #[test]
+    fn priorities_have_their_weights_indices_and_flow_control() {
+        let levels = [
+            (Priority::RealTime, 8, 0, false),
+            (Priority::Normal, 4, 1, false),
+            (Priority::Stream, 2, 2, true),
+            (Priority::Bulk, 1, 3, true),
+        ];
+        for (priority, weight, index, flow) in levels {
+            assert_eq!(priority.weight(), weight, "{priority:?}");
+            assert_eq!(priority.index(), index, "{priority:?}");
+            assert_eq!(priority.is_flow_controlled(), flow, "{priority:?}");
+        }
+    }
+}

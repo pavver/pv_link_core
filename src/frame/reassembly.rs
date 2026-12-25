@@ -81,25 +81,7 @@ impl Reassembler {
         }
 
         let Some(buffer) = self.partial.get_mut(&key) else {
-            // First chunk of a message.
-            if payload.len() > self.max_message_size {
-                if !header.fin {
-                    self.reserve_slot()?;
-                    self.discarding.insert(key);
-                }
-                return Ok(Some(too_large));
-            }
-            if header.fin {
-                return Ok(Some(Assembled::Message {
-                    kind: header.kind,
-                    priority: header.priority,
-                    id: header.id,
-                    payload: payload.to_vec(),
-                }));
-            }
-            self.reserve_slot()?;
-            self.partial.insert(key, payload.to_vec());
-            return Ok(None);
+            return self.first_chunk(header, key, payload, too_large);
         };
 
         if buffer.len() + payload.len() > self.max_message_size {
@@ -121,6 +103,34 @@ impl Reassembler {
             id: header.id,
             payload,
         }))
+    }
+
+    /// The first chunk of a message: complete, too large, or the start of a buffer.
+    fn first_chunk(
+        &mut self,
+        header: ChunkHeader,
+        key: Key,
+        payload: &[u8],
+        too_large: Assembled,
+    ) -> Result<Option<Assembled>, Error> {
+        if payload.len() > self.max_message_size {
+            if !header.fin {
+                self.reserve_slot()?;
+                self.discarding.insert(key);
+            }
+            return Ok(Some(too_large));
+        }
+        if header.fin {
+            return Ok(Some(Assembled::Message {
+                kind: header.kind,
+                priority: header.priority,
+                id: header.id,
+                payload: payload.to_vec(),
+            }));
+        }
+        self.reserve_slot()?;
+        self.partial.insert(key, payload.to_vec());
+        Ok(None)
     }
 
     fn reserve_slot(&self) -> Result<(), Error> {
