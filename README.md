@@ -25,6 +25,9 @@ Keys come from `getrandom`. ESP-IDF and every OS work as they are; in a browser 
 ## Origin
 
 Split from `notifiapp-transport` (same author, MIT), with its history.
+The wire format is unchanged. The API differs: the crate has its own `Error`,
+`NoiseHandshake::remote_static` returns a `Result`, and the public `MAX_NOISE_MESSAGE` is gone
+(handshake buffers are sized to the XX messages).
 
 ## License
 
