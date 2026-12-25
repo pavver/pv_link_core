@@ -16,7 +16,7 @@
 mod delay;
 
 use crate::error::Error;
-use crate::frame::{ChunkHeader, ChunkKind, Priority, chunk_count, encode_chunk};
+use crate::frame::{ChunkHeader, ChunkKind, Message, Priority, chunk_count, encode_chunk};
 use crate::time::Timestamp;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -24,15 +24,6 @@ use delay::DelayWindow;
 
 /// Upper bound of queued control chunks; exceeding it means the peer floods us with pings.
 const MAX_CONTROL_QUEUE: usize = 256;
-
-/// A data message to send.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Message {
-    pub kind: ChunkKind,
-    pub priority: Priority,
-    pub id: u32,
-    pub payload: Vec<u8>,
-}
 
 /// What [`Mux::push`] did with a message.
 #[derive(Debug, PartialEq, Eq)]
@@ -416,7 +407,7 @@ mod tests {
         let mut out = Vec::new();
         while let Some(chunk) = mux.next_chunk(NOW) {
             let (h, p) = ChunkHeader::parse(&chunk)?;
-            if let Some(Assembled::Message { payload, .. }) = r.feed(h, p)? {
+            if let Some(Assembled::Message(Message { payload, .. })) = r.feed(h, p)? {
                 out.push(payload);
             }
         }

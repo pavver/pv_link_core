@@ -11,6 +11,17 @@ pub use header::{
 };
 pub use reassembly::{Assembled, Reassembler};
 
+use alloc::vec::Vec;
+
+/// A logical message: what a sender queues and what reassembly hands back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Message {
+    pub kind: ChunkKind,
+    pub priority: Priority,
+    pub id: u32,
+    pub payload: Vec<u8>,
+}
+
 /// Noise transport messages are limited to 65535 bytes including the 16-byte AEAD tag.
 pub const MAX_CHUNK_SIZE: usize = 65535 - 16 - HEADER_LEN;
 

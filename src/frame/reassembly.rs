@@ -1,3 +1,4 @@
+use super::Message;
 use super::header::{ChunkHeader, ChunkKind, Priority};
 use crate::error::Error;
 use alloc::collections::{BTreeMap, BTreeSet};
@@ -16,12 +17,7 @@ fn key_of(header: &ChunkHeader) -> Key {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Assembled {
     /// A complete logical message.
-    Message {
-        kind: ChunkKind,
-        priority: Priority,
-        id: u32,
-        payload: Vec<u8>,
-    },
+    Message(Message),
     /// The message exceeded `max_message_size`; its remaining chunks are discarded.
     /// Reported once per message, as soon as the limit is crossed.
     TooLarge {
@@ -97,12 +93,12 @@ impl Reassembler {
         }
         let payload = core::mem::take(buffer);
         self.partial.remove(&key);
-        Ok(Some(Assembled::Message {
+        Ok(Some(Assembled::Message(Message {
             kind: header.kind,
             priority: header.priority,
             id: header.id,
             payload,
-        }))
+        })))
     }
 
     /// The first chunk of a message: complete, too large, or the start of a buffer.
@@ -121,12 +117,12 @@ impl Reassembler {
             return Ok(Some(too_large));
         }
         if header.fin {
-            return Ok(Some(Assembled::Message {
+            return Ok(Some(Assembled::Message(Message {
                 kind: header.kind,
                 priority: header.priority,
                 id: header.id,
                 payload: payload.to_vec(),
-            }));
+            })));
         }
         self.reserve_slot()?;
         self.partial.insert(key, payload.to_vec());
@@ -168,12 +164,12 @@ mod tests {
         let out = feed_all(&mut r, &chunks)?;
         assert_eq!(
             out,
-            vec![Assembled::Message {
+            vec![Assembled::Message(Message {
                 kind: ChunkKind::Event,
                 priority: Priority::Normal,
                 id: 0,
                 payload: b"hi".to_vec(),
-            }]
+            })]
         );
         assert_eq!(r.pending(), 0);
         Ok(())
@@ -200,18 +196,18 @@ mod tests {
         }
         let out = feed_all(&mut r, &mixed)?;
         assert_eq!(out.len(), 2);
-        assert!(out.contains(&Assembled::Message {
+        assert!(out.contains(&Assembled::Message(Message {
             kind: ChunkKind::Response,
             priority: Priority::Bulk,
             id: 1,
             payload: a,
-        }));
-        assert!(out.contains(&Assembled::Message {
+        })));
+        assert!(out.contains(&Assembled::Message(Message {
             kind: ChunkKind::Event,
             priority: Priority::Normal,
             id: 0,
             payload: b,
-        }));
+        })));
         Ok(())
     }
 
@@ -225,8 +221,12 @@ mod tests {
         chunks.extend(low[1..].iter().cloned());
         let out = feed_all(&mut r, &chunks)?;
         assert_eq!(out.len(), 2);
-        assert!(matches!(&out[0], Assembled::Message { payload, .. } if payload == &vec![2; 4]));
-        assert!(matches!(&out[1], Assembled::Message { payload, .. } if payload == &vec![1; 20]));
+        assert!(
+            matches!(&out[0], Assembled::Message(Message { payload, .. }) if payload == &vec![2; 4])
+        );
+        assert!(
+            matches!(&out[1], Assembled::Message(Message { payload, .. }) if payload == &vec![1; 20])
+        );
         Ok(())
     }
 
@@ -246,12 +246,12 @@ mod tests {
                     priority: Priority::Normal,
                     id: 3,
                 },
-                Assembled::Message {
+                Assembled::Message(Message {
                     kind: ChunkKind::Request,
                     priority: Priority::Normal,
                     id: 4,
                     payload: vec![1; 4],
-                },
+                }),
             ]
         );
         assert_eq!(r.pending(), 0);
@@ -289,7 +289,7 @@ mod tests {
             let exact = split_message(ChunkKind::Request, Priority::Normal, 1, &[5; 16], chunk);
             assert!(matches!(
                 feed_all(&mut r, &exact)?.as_slice(),
-                [Assembled::Message { payload, .. }] if payload.len() == 16
+                [Assembled::Message(Message { payload, .. })] if payload.len() == 16
             ));
             let over = split_message(ChunkKind::Request, Priority::Normal, 2, &[5; 17], chunk + 1);
             assert!(matches!(
