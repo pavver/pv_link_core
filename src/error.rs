@@ -1,73 +1,20 @@
+//! Errors of the core: all of them are fatal for the connection they came from.
+
+use alloc::string::String;
 use thiserror::Error;
 
-/// Top-level error type for all transport operations.
+/// A failure of framing, the Noise handshake or a key.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
-pub enum TransportError {
-    /// The endpoint URL cannot be parsed or uses an unsupported scheme.
-    #[error("invalid endpoint URL: {0}")]
-    InvalidUrl(String),
-
-    /// The configuration is invalid (protocol name, limits, keys).
-    #[error("invalid configuration: {0}")]
-    InvalidConfig(String),
-
-    /// The link could not be opened (DNS, TCP, TLS, WebSocket upgrade, timeout).
-    #[error("connection failed: {0}")]
-    ConnectionFailed(String),
-
-    /// An established connection was closed or died.
-    #[error("connection lost")]
-    ConnectionLost,
-
-    /// Version exchange or Noise handshake failed.
-    #[error("handshake failed: {0}")]
-    HandshakeFailed(String),
-
-    /// The server speaks a different protocol version.
-    #[error("version mismatch: client={client}, server={server}")]
-    VersionMismatch { client: String, server: String },
-
-    /// The server presented a key different from the pinned one (fingerprints).
-    #[error("server key mismatch: expected={expected}, actual={actual}")]
-    ServerKeyMismatch { expected: String, actual: String },
-
-    /// Authentication was rejected or credentials are missing.
-    #[error("unauthorized")]
-    Unauthorized,
-
-    /// No response within the request timeout.
-    #[error("request timed out")]
-    RequestTimeout,
-
-    /// The request was cancelled by the peer or locally.
-    #[error("request cancelled")]
-    Cancelled,
-
-    /// A logical message exceeds `max_message_size`.
-    #[error("message exceeds maximum size of {max} bytes")]
-    MessageTooLarge { max: usize },
-
-    /// A non-blocking send found the queue full.
-    #[error("send queue is full")]
-    BufferFull,
-
-    /// No endpoint is reachable and the offline grace period has elapsed.
-    #[error("offline")]
-    Offline,
-
-    /// The client or connection was shut down locally.
-    #[error("transport shut down")]
-    Shutdown,
-
-    /// Device key storage failed.
-    #[error("key store error: {0}")]
-    KeyStore(String),
-
-    /// The peer violated the wire format.
+pub enum Error {
+    /// The peer violated the wire format or a limit.
     #[error("protocol violation: {0}")]
     Protocol(String),
 
-    /// A response stream was terminated by the server with an error payload.
-    #[error("stream ended with remote error ({} bytes)", .0.len())]
-    Remote(Vec<u8>),
+    /// The Noise handshake failed.
+    #[error("handshake failed: {0}")]
+    Handshake(String),
+
+    /// A key could not be generated or decoded.
+    #[error("key error: {0}")]
+    Key(String),
 }

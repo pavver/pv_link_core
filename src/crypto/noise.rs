@@ -1,7 +1,11 @@
 use super::keys::{Keypair, PublicKey};
-use crate::error::TransportError;
+use crate::error::Error;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
 use snow::{HandshakeState, StatelessTransportState, params::NoiseParams};
-use std::sync::Arc;
 
 /// Noise pattern used by all NotifiApp connections.
 pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2b";
@@ -12,14 +16,14 @@ pub const TAG_LEN: usize = 16;
 /// Maximum Noise message length.
 pub const MAX_NOISE_MESSAGE: usize = 65535;
 
-pub(crate) fn params() -> Result<NoiseParams, TransportError> {
+pub(crate) fn params() -> Result<NoiseParams, Error> {
     NOISE_PATTERN
         .parse()
-        .map_err(|e: snow::Error| TransportError::HandshakeFailed(format!("noise params: {e}")))
+        .map_err(|e: snow::Error| Error::Handshake(format!("noise params: {e}")))
 }
 
-fn hs_err(e: snow::Error) -> TransportError {
-    TransportError::HandshakeFailed(format!("noise: {e}"))
+fn hs_err(e: snow::Error) -> Error {
+    Error::Handshake(format!("noise: {e}"))
 }
 
 /// Noise XX handshake in progress.
@@ -29,7 +33,7 @@ pub struct NoiseHandshake {
 
 impl NoiseHandshake {
     /// Client side (`-> e`, `<- e, ee, s, es`, `-> s, se`).
-    pub fn initiator(local: &Keypair) -> Result<Self, TransportError> {
+    pub fn initiator(local: &Keypair) -> Result<Self, Error> {
         let state = snow::Builder::new(params()?)
             .local_private_key(local.secret.as_bytes())
             .map_err(hs_err)?
@@ -41,7 +45,7 @@ impl NoiseHandshake {
     }
 
     /// Server side.
-    pub fn responder(local: &Keypair) -> Result<Self, TransportError> {
+    pub fn responder(local: &Keypair) -> Result<Self, Error> {
         let state = snow::Builder::new(params()?)
             .local_private_key(local.secret.as_bytes())
             .map_err(hs_err)?
@@ -53,7 +57,7 @@ impl NoiseHandshake {
     }
 
     /// Produce the next handshake message.
-    pub fn write(&mut self) -> Result<Vec<u8>, TransportError> {
+    pub fn write(&mut self) -> Result<Vec<u8>, Error> {
         let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
         let len = self.state.write_message(&[], &mut buf).map_err(hs_err)?;
         buf.truncate(len);
@@ -61,7 +65,7 @@ impl NoiseHandshake {
     }
 
     /// Consume the next handshake message from the peer.
-    pub fn read(&mut self, message: &[u8]) -> Result<(), TransportError> {
+    pub fn read(&mut self, message: &[u8]) -> Result<(), Error> {
         let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
         self.state.read_message(message, &mut buf).map_err(hs_err)?;
         Ok(())
@@ -80,11 +84,9 @@ impl NoiseHandshake {
     }
 
     /// Switch to transport mode, producing independent send / receive halves.
-    pub fn into_transport(self) -> Result<(NoiseSender, NoiseReceiver), TransportError> {
+    pub fn into_transport(self) -> Result<(NoiseSender, NoiseReceiver), Error> {
         if !self.state.is_handshake_finished() {
-            return Err(TransportError::HandshakeFailed(
-                "noise handshake not finished".into(),
-            ));
+            return Err(Error::Handshake("noise handshake not finished".into()));
         }
         let state = Arc::new(self.state.into_stateless_transport_mode().map_err(hs_err)?);
         Ok((
@@ -104,12 +106,12 @@ pub struct NoiseSender {
 }
 
 impl NoiseSender {
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, TransportError> {
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; plaintext.len() + TAG_LEN];
         let len = self
             .state
             .write_message(self.nonce, plaintext, &mut out)
-            .map_err(|e| TransportError::Protocol(format!("noise encrypt: {e}")))?;
+            .map_err(|e| Error::Protocol(format!("noise encrypt: {e}")))?;
         self.nonce = self.nonce.wrapping_add(1);
         out.truncate(len);
         Ok(out)
@@ -123,12 +125,12 @@ pub struct NoiseReceiver {
 }
 
 impl NoiseReceiver {
-    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, TransportError> {
+    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = vec![0u8; ciphertext.len()];
         let len = self
             .state
             .read_message(self.nonce, ciphertext, &mut out)
-            .map_err(|e| TransportError::Protocol(format!("noise decrypt: {e}")))?;
+            .map_err(|e| Error::Protocol(format!("noise decrypt: {e}")))?;
         self.nonce = self.nonce.wrapping_add(1);
         out.truncate(len);
         Ok(out)
@@ -140,7 +142,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xx_handshake_exchanges_static_keys() -> Result<(), TransportError> {
+    fn xx_handshake_exchanges_static_keys() -> Result<(), Error> {
         let client_keys = Keypair::generate()?;
         let server_keys = Keypair::generate()?;
         let mut client = NoiseHandshake::initiator(&client_keys)?;
@@ -164,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn tampered_message_fails() -> Result<(), TransportError> {
+    fn tampered_message_fails() -> Result<(), Error> {
         let mut client = NoiseHandshake::initiator(&Keypair::generate()?)?;
         let mut server = NoiseHandshake::responder(&Keypair::generate()?)?;
         server.read(&client.write()?)?;

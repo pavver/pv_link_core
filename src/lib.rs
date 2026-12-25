@@ -1,87 +1,29 @@
-//! # notifiapp-transport
+//! # pv_link_core
 //!
-//! Byte transport between NotifiApp clients and servers.
-//! It knows nothing about protocol types: requests, responses and events are opaque `Vec<u8>`.
+//! The sans-IO core of the pv_link transport. It reads and writes nothing itself: adapters
+//! (`pv_link`: tokio, browser, ESP-IDF) feed it bytes and take bytes back, so every side
+//! runs the same protocol code.
 //!
 //! ```text
-//! WebSocket (tokio-tungstenite / gloo-net)
-//!   → "NAME VERSION" / PROTOCOL_ACCEPTED
-//!   → Noise_XX_25519_ChaChaPoly_BLAKE2b (persistent device key, pinned server key)
-//!   → Auth (known device key, or login + password once)
-//!   → chunks: 8-byte header + ≤ chunk_size payload, one chunk per WS message
-//!   → WFQ over chunks (RealTime 8 / Normal 4 / Stream 2 / Bulk 1), control frames first
+//! one WebSocket binary message = one Noise transport message = one chunk
+//! chunk = 8-byte header (kind, flags, priority, reserved, id) + payload
+//! Noise_XX_25519_ChaChaPoly_BLAKE2b with a persistent static key on each side
 //! ```
 //!
-//! ## Feature flags
-//!
-//! | Feature          | Default | Description                                         |
-//! |------------------|---------|-----------------------------------------------------|
-//! | `ws`             | ✓       | WebSocket client (native and wasm32); implies `crypto` |
-//! | `crypto`         | ✓       | Noise XX, keys, fingerprints, key stores            |
-//! | `server`         |         | Server side `accept` (native only)                  |
-//! | `insecure-plain` |         | Unencrypted channel for tests only                  |
-//!
-//! ## Client
-//!
-//! ```ignore
-//! let config = ClientConfig::new("NOTIFI_APP", PROTOCOL_VERSION)?;
-//! let client = TransportClient::new(config, Arc::new(MyAuth), Arc::new(FileKeyStore::new(dir)));
-//! client.set_profile(profile)?;
-//! client.network_changed(NetworkHint::Wifi { ssid: Some("Home".into()) });
-//! let response = client.request(bytes, Priority::Normal).await?;
-//! ```
-//!
-//! ## Server
-//!
-//! ```ignore
-//! let conn = notifiapp_transport::server::accept(ws, config, auth).await?;
-//! while let Some(Incoming::Request { id, payload, .. }) = conn.incoming.recv().await {
-//!     conn.handle.respond(id, handle(payload).await).await?;
-//! }
-//! ```
+//! `no_std` + `alloc`. Randomness for keys comes from `getrandom`, so the target must be one it
+//! supports (ESP-IDF, wasm with `wasm_js`, any OS).
 
-pub mod auth;
+#![no_std]
+#![forbid(unsafe_code)]
+
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+pub mod crypto;
 pub mod error;
 pub mod frame;
-pub mod runtime;
 
-#[cfg(feature = "crypto")]
-pub mod crypto;
-
-#[cfg(feature = "ws")]
-mod connection;
-#[cfg(feature = "ws")]
-mod link;
-#[cfg(feature = "ws")]
-mod mux;
-
-#[cfg(feature = "ws")]
-pub mod client;
-
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub mod server;
-
-pub use auth::{AuthDecision, ClientAuth, NoAuth};
-pub use error::TransportError;
+pub use crypto::{Keypair, PublicKey, fingerprint};
+pub use error::Error;
 pub use frame::{CloseReason, MAX_LINK_MESSAGE, Priority};
-
-#[cfg(feature = "crypto")]
-pub use auth::{AcceptAll, ServerAuth};
-#[cfg(all(feature = "crypto", not(target_arch = "wasm32")))]
-pub use crypto::FileKeyStore;
-#[cfg(feature = "crypto")]
-pub use crypto::{KeyStore, Keypair, MemoryKeyStore, PublicKey, fingerprint};
-
-#[cfg(feature = "ws")]
-pub use client::{
-    ClientConfig, ConnectionEvent, ConnectionEventReceiver, Endpoint, EndpointId, EndpointKind,
-    EndpointKindTag, EventReceiver, NetworkHint, ResponseStream, ServerProfile, TransportClient,
-    TransportState,
-};
-#[cfg(feature = "ws")]
-pub use connection::{CloseInfo, ConnectionId};
-
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub use server::{
-    ConnectionHandle, Incoming, IncomingReceiver, ServerConfig, ServerConnection, accept,
-};

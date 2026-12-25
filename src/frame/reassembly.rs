@@ -1,6 +1,8 @@
 use super::header::{ChunkHeader, ChunkKind, Priority};
-use crate::error::TransportError;
-use std::collections::{HashMap, HashSet};
+use crate::error::Error;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::vec::Vec;
 
 /// Reassembly key. Chunks of one logical message never interleave inside one
 /// priority level, so `(kind, priority, id)` is unique even for `id = 0` events.
@@ -33,8 +35,8 @@ pub enum Assembled {
 pub struct Reassembler {
     max_message_size: usize,
     max_partial: usize,
-    partial: HashMap<Key, Vec<u8>>,
-    discarding: HashSet<Key>,
+    partial: BTreeMap<Key, Vec<u8>>,
+    discarding: BTreeSet<Key>,
 }
 
 impl Reassembler {
@@ -42,8 +44,8 @@ impl Reassembler {
         Self {
             max_message_size,
             max_partial,
-            partial: HashMap::new(),
-            discarding: HashSet::new(),
+            partial: BTreeMap::new(),
+            discarding: BTreeSet::new(),
         }
     }
 
@@ -57,9 +59,9 @@ impl Reassembler {
         &mut self,
         header: ChunkHeader,
         payload: &[u8],
-    ) -> Result<Option<Assembled>, TransportError> {
+    ) -> Result<Option<Assembled>, Error> {
         if header.kind.is_control() && !header.fin {
-            return Err(TransportError::Protocol(format!(
+            return Err(Error::Protocol(format!(
                 "control chunk {:?} must be a single chunk",
                 header.kind
             )));
@@ -120,9 +122,9 @@ impl Reassembler {
         }))
     }
 
-    fn reserve_slot(&self) -> Result<(), TransportError> {
+    fn reserve_slot(&self) -> Result<(), Error> {
         if self.pending() >= self.max_partial {
-            return Err(TransportError::Protocol(format!(
+            return Err(Error::Protocol(format!(
                 "more than {} partial messages",
                 self.max_partial
             )));
@@ -135,8 +137,9 @@ impl Reassembler {
 mod tests {
     use super::*;
     use crate::frame::header::split_message;
+    use alloc::vec;
 
-    fn feed_all(r: &mut Reassembler, chunks: &[Vec<u8>]) -> Result<Vec<Assembled>, TransportError> {
+    fn feed_all(r: &mut Reassembler, chunks: &[Vec<u8>]) -> Result<Vec<Assembled>, Error> {
         let mut out = Vec::new();
         for chunk in chunks {
             let (header, payload) = ChunkHeader::parse(chunk)?;
@@ -148,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn single_chunk_message() -> Result<(), TransportError> {
+    fn single_chunk_message() -> Result<(), Error> {
         let mut r = Reassembler::new(1024, 4);
         let chunks = split_message(ChunkKind::Event, Priority::Normal, 0, b"hi", 16);
         let out = feed_all(&mut r, &chunks)?;
@@ -166,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_messages_reassemble() -> Result<(), TransportError> {
+    fn interleaved_messages_reassemble() -> Result<(), Error> {
         let mut r = Reassembler::new(1024, 4);
         let a: Vec<u8> = (0..50).collect();
         let b: Vec<u8> = (100..140).collect();
@@ -202,7 +205,7 @@ mod tests {
     }
 
     #[test]
-    fn events_of_different_priorities_do_not_mix() -> Result<(), TransportError> {
+    fn events_of_different_priorities_do_not_mix() -> Result<(), Error> {
         let mut r = Reassembler::new(1024, 4);
         let low = split_message(ChunkKind::Event, Priority::Bulk, 0, &[1; 20], 8);
         let high = split_message(ChunkKind::Event, Priority::RealTime, 0, &[2; 4], 8);
@@ -217,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn too_large_is_reported_once_and_discarded() -> Result<(), TransportError> {
+    fn too_large_is_reported_once_and_discarded() -> Result<(), Error> {
         let mut r = Reassembler::new(16, 4);
         let big = split_message(ChunkKind::Request, Priority::Normal, 3, &[0; 40], 8);
         let ok = split_message(ChunkKind::Request, Priority::Normal, 4, &[1; 4], 8);
@@ -245,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn too_many_partial_messages_is_fatal() -> Result<(), TransportError> {
+    fn too_many_partial_messages_is_fatal() -> Result<(), Error> {
         let mut r = Reassembler::new(1024, 2);
         for id in 1..=2 {
             let chunks = split_message(ChunkKind::Request, Priority::Normal, id, &[0; 16], 8);
@@ -259,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_chunk_control_is_rejected() -> Result<(), TransportError> {
+    fn multi_chunk_control_is_rejected() -> Result<(), Error> {
         let mut r = Reassembler::new(1024, 2);
         let chunks = split_message(ChunkKind::Auth, Priority::Normal, 0, &[0; 16], 8);
         let (h, p) = ChunkHeader::parse(&chunks[0])?;

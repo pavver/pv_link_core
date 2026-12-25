@@ -1,4 +1,7 @@
-use crate::error::TransportError;
+use crate::error::Error;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 /// Size of the fixed chunk header in bytes.
@@ -157,14 +160,14 @@ impl ChunkHeader {
     }
 
     /// Parse a header and return it together with the remaining payload.
-    pub fn parse(chunk: &[u8]) -> Result<(Self, &[u8]), TransportError> {
+    pub fn parse(chunk: &[u8]) -> Result<(Self, &[u8]), Error> {
         let (head, payload) = chunk
             .split_first_chunk::<HEADER_LEN>()
-            .ok_or_else(|| TransportError::Protocol("chunk shorter than header".into()))?;
+            .ok_or_else(|| Error::Protocol("chunk shorter than header".into()))?;
         let kind = ChunkKind::from_u8(head[0])
-            .ok_or_else(|| TransportError::Protocol(format!("unknown chunk kind {}", head[0])))?;
+            .ok_or_else(|| Error::Protocol(format!("unknown chunk kind {}", head[0])))?;
         let priority = Priority::from_u8(head[2])
-            .ok_or_else(|| TransportError::Protocol(format!("unknown priority {}", head[2])))?;
+            .ok_or_else(|| Error::Protocol(format!("unknown priority {}", head[2])))?;
         let id = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
         Ok((
             Self {
@@ -222,7 +225,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_round_trip() -> Result<(), TransportError> {
+    fn header_round_trip() -> Result<(), Error> {
         let header = ChunkHeader::new(ChunkKind::StreamItem, Priority::Bulk, 0xDEAD_BEEF, true);
         let chunk = encode_chunk(&header, b"abc");
         assert_eq!(&chunk[..HEADER_LEN], &[3, 1, 3, 0, 0xEF, 0xBE, 0xAD, 0xDE]);
@@ -233,10 +236,10 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_round_trips() -> Result<(), TransportError> {
+    fn every_kind_round_trips() -> Result<(), Error> {
         for raw in 1..=13u8 {
-            let kind = ChunkKind::from_u8(raw)
-                .ok_or_else(|| TransportError::Protocol("missing kind".into()))?;
+            let kind =
+                ChunkKind::from_u8(raw).ok_or_else(|| Error::Protocol("missing kind".into()))?;
             let chunk = encode_chunk(&ChunkHeader::new(kind, Priority::Normal, 7, false), &[]);
             let (parsed, payload) = ChunkHeader::parse(&chunk)?;
             assert_eq!(parsed.kind, kind);
@@ -255,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn split_sets_fin_only_on_last() -> Result<(), TransportError> {
+    fn split_sets_fin_only_on_last() -> Result<(), Error> {
         let payload = vec![7u8; 10];
         let chunks = split_message(ChunkKind::Request, Priority::Normal, 5, &payload, 4);
         assert_eq!(chunks.len(), 3);
@@ -271,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_message_is_single_fin_chunk() -> Result<(), TransportError> {
+    fn empty_message_is_single_fin_chunk() -> Result<(), Error> {
         let chunks = split_message(ChunkKind::StreamEnd, Priority::Normal, 9, &[], 4);
         assert_eq!(chunks.len(), 1);
         let (header, payload) = ChunkHeader::parse(&chunks[0])?;

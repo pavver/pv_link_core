@@ -1,7 +1,10 @@
-use crate::error::TransportError;
+use crate::error::Error;
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
 use blake2::{Blake2b512, Digest};
+use core::fmt;
 use serde::{Deserialize, Serialize};
-use std::fmt;
 use zeroize::Zeroizing;
 
 /// Length of X25519 keys in bytes.
@@ -15,10 +18,10 @@ const FINGERPRINT_BYTES: usize = 10;
 pub struct PublicKey(pub [u8; KEY_LEN]);
 
 impl PublicKey {
-    pub fn from_slice(bytes: &[u8]) -> Result<Self, TransportError> {
+    pub fn from_slice(bytes: &[u8]) -> Result<Self, Error> {
         let key: [u8; KEY_LEN] = bytes
             .try_into()
-            .map_err(|_| TransportError::HandshakeFailed("invalid public key length".into()))?;
+            .map_err(|_| Error::Handshake("invalid public key length".into()))?;
         Ok(Self(key))
     }
 
@@ -73,16 +76,16 @@ pub struct Keypair {
 
 impl Keypair {
     /// Generate a fresh random key pair.
-    pub fn generate() -> Result<Self, TransportError> {
+    pub fn generate() -> Result<Self, Error> {
         let params = super::noise::params()?;
         let kp = snow::Builder::new(params)
             .generate_keypair()
-            .map_err(|e| TransportError::KeyStore(format!("key generation failed: {e}")))?;
+            .map_err(|e| Error::Key(format!("key generation failed: {e}")))?;
         let secret = Zeroizing::new(kp.private);
         let secret: [u8; KEY_LEN] = secret
             .as_slice()
             .try_into()
-            .map_err(|_| TransportError::KeyStore("unexpected private key length".into()))?;
+            .map_err(|_| Error::Key("unexpected private key length".into()))?;
         Ok(Self {
             public: PublicKey::from_slice(&kp.public)?,
             secret: SecretKey::from_bytes(secret),
@@ -106,17 +109,17 @@ impl Keypair {
     }
 
     /// Parse the format produced by [`Keypair::to_bytes`].
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, TransportError> {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() != KEY_LEN * 2 {
-            return Err(TransportError::KeyStore("invalid key file length".into()));
+            return Err(Error::Key("invalid key file length".into()));
         }
         let (secret, public) = bytes.split_at(KEY_LEN);
         let secret: [u8; KEY_LEN] = secret
             .try_into()
-            .map_err(|_| TransportError::KeyStore("invalid secret key".into()))?;
+            .map_err(|_| Error::Key("invalid secret key".into()))?;
         let public: [u8; KEY_LEN] = public
             .try_into()
-            .map_err(|_| TransportError::KeyStore("invalid public key".into()))?;
+            .map_err(|_| Error::Key("invalid public key".into()))?;
         Ok(Self::from_parts(secret, public))
     }
 }
@@ -187,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn keypair_bytes_round_trip() -> Result<(), TransportError> {
+    fn keypair_bytes_round_trip() -> Result<(), Error> {
         let kp = Keypair::generate()?;
         let restored = Keypair::from_bytes(&kp.to_bytes())?;
         assert_eq!(restored.public, kp.public);
