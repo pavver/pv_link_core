@@ -23,7 +23,9 @@ extern crate std;
 pub mod crypto;
 pub mod error;
 pub mod frame;
+pub mod link;
 pub mod mux;
+pub mod setup;
 pub mod time;
 
 pub use crypto::{Keypair, PublicKey, fingerprint};

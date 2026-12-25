@@ -24,6 +24,8 @@ Before every commit:
 cargo fmt --check
 cargo test
 cargo clippy --all-targets -- -D warnings
+cargo test --features insecure-plain
+cargo clippy --all-targets --features insecure-plain -- -D warnings
 RUSTFLAGS='--cfg getrandom_backend="unsupported"' cargo build --target riscv32imac-unknown-none-elf
 cargo +nightly miri test --lib
 ```

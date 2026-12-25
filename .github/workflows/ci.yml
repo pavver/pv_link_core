@@ -16,6 +16,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --features insecure-plain
+      - run: cargo clippy --all-targets --features insecure-plain -- -D warnings
       - run: cargo build --target riscv32imac-unknown-none-elf
         env:
           RUSTFLAGS: --cfg getrandom_backend="unsupported"
