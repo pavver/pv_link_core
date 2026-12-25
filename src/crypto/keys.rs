@@ -190,6 +190,15 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_matches_an_independent_blake2b_and_base32() {
+        // Python: base32(blake2b(bytes([7] * 32)).digest()[:10]) in groups of four.
+        assert_eq!(
+            fingerprint(&PublicKey([7u8; KEY_LEN])),
+            "DD6J-OYAC-CVSZ-J44B"
+        );
+    }
+
+    #[test]
     fn keypair_bytes_round_trip() -> Result<(), Error> {
         let kp = Keypair::generate()?;
         let restored = Keypair::from_bytes(&kp.to_bytes())?;

@@ -9,11 +9,11 @@ repository = "https://github.com/pavver/pv_link_core"
 exclude = ["/.github", "/tools", "AGENTS.md", "CLAUDE.md", "MAP.md", ".mapignore"]
 
 [dependencies]
-serde = { version = "1.0.229", default-features = false, features = ["derive"] }
-thiserror = { version = "2.0.19", default-features = false }
-blake2 = { version = "0.10.6", default-features = false }
-zeroize = { version = "1.9.0", default-features = false, features = ["alloc"] }
-snow = { version = "0.10.0", default-features = false, features = [
+serde = { version = "1.0.230", default-features = false, features = ["derive"] }
+thiserror = { version = "2.0.24", default-features = false }
+blake2 = { version = "0.11.0", default-features = false }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
+snow = { version = "0.10.3", default-features = false, features = [
     "use-chacha20poly1305",
     "use-blake2",
     "use-curve25519",
