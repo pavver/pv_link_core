@@ -25,6 +25,7 @@ pub mod error;
 pub mod frame;
 pub mod link;
 pub mod mux;
+pub mod session;
 pub mod setup;
 pub mod time;
 

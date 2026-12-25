@@ -7,6 +7,7 @@ The crate root: the public surface of the core and its error type.
 - `time.rs` - timestamps the adapters hand in, since the core reads no clock
 - `frame/` - chunk header, splitting of messages into chunks, reassembly
 - `mux/` - outgoing queue: WFQ over chunks, bounded levels, control frames, delay-based flow window
+- `session/` - established connection as a state machine: mux, reassembly, heartbeat, RTT and close
 - `crypto/` - Noise XX handshake and transport halves, static keys, fingerprints
 - `setup/` - connection setup as state machines: version exchange, Noise XX, server key check, auth
 - `link.rs` - the WebSocket message the core reads and writes: text or binary

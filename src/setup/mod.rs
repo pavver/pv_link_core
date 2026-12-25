@@ -228,4 +228,4 @@ fn out_of_turn(call: &str) -> SetupError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

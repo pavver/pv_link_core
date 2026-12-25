@@ -1,8 +1,9 @@
 # pv_link_core
 
 The sans-IO core of the pv_link transport. It frames and reassembles messages, orders outgoing chunks
-(WFQ by priority, bounded queues, a delay-based flow window) and sets a connection up (version
-exchange, Noise XX, server key check, authentication) as a state machine, and it never touches a socket,
+(WFQ by priority, bounded queues, a delay-based flow window), sets a connection up (version
+exchange, Noise XX, server key check, authentication) and drives an established session (heartbeat,
+RTT and close) as state machines, and it never touches a socket,
 a clock or a runtime: the adapter passes the time in as a `Timestamp` and wakes
 its own tasks. The adapters in
 [pv_link](https://github.com/pavver/pv_link) (tokio, browser, ESP-IDF) feed it bytes and take bytes back,

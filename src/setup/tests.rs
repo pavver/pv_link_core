@@ -177,6 +177,12 @@ fn accept(_: Asked, _: &[u8]) -> Option<AuthDecision> {
     })
 }
 
+/// Run a full client/server Noise setup in memory and return both established channels.
+pub(crate) fn establish() -> (Established, Established) {
+    let out = default_run(None, accept);
+    (out.client.done(), out.server.done())
+}
+
 fn keys() -> (Keypair, Keypair) {
     (
         Keypair::generate().expect("test keys"),
@@ -438,7 +444,12 @@ fn noise_channel() -> (TxCipher, RxCipher) {
     (TxCipher::Noise(tx), RxCipher::Noise(rx))
 }
 
-fn sealed_chunk(tx: &mut TxCipher, kind: ChunkKind, fin: bool, body: &[u8]) -> LinkMessage {
+pub(crate) fn sealed_chunk(
+    tx: &mut TxCipher,
+    kind: ChunkKind,
+    fin: bool,
+    body: &[u8],
+) -> LinkMessage {
     let header = ChunkHeader::new(kind, Priority::RealTime, 0, fin);
     LinkMessage::Binary(tx.seal(&encode_chunk(&header, body)).expect("seal"))
 }
