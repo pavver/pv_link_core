@@ -1,4 +1,4 @@
-use super::keys::{Keypair, PublicKey};
+use super::keys::{KEY_LEN, Keypair, PublicKey};
 use crate::error::Error;
 use alloc::boxed::Box;
 use alloc::format;
@@ -13,8 +13,9 @@ pub const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2b";
 /// AEAD tag length.
 pub const TAG_LEN: usize = 16;
 
-/// Maximum Noise message length.
-pub const MAX_NOISE_MESSAGE: usize = 65535;
+/// Longest XX handshake message with an empty payload: the second one, an ephemeral key,
+/// the encrypted static key and the tag of the empty payload.
+const HANDSHAKE_MESSAGE_MAX: usize = KEY_LEN + (KEY_LEN + TAG_LEN) + TAG_LEN;
 
 pub(crate) fn params() -> Result<NoiseParams, Error> {
     NOISE_PATTERN
@@ -58,7 +59,7 @@ impl NoiseHandshake {
 
     /// Produce the next handshake message.
     pub fn write(&mut self) -> Result<Vec<u8>, Error> {
-        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
+        let mut buf = vec![0u8; HANDSHAKE_MESSAGE_MAX];
         let len = self.state.write_message(&[], &mut buf).map_err(hs_err)?;
         buf.truncate(len);
         Ok(buf)
@@ -66,7 +67,8 @@ impl NoiseHandshake {
 
     /// Consume the next handshake message from the peer.
     pub fn read(&mut self, message: &[u8]) -> Result<(), Error> {
-        let mut buf = vec![0u8; MAX_NOISE_MESSAGE];
+        // The payload is never longer than the message that carries it.
+        let mut buf = vec![0u8; message.len()];
         self.state.read_message(message, &mut buf).map_err(hs_err)?;
         Ok(())
     }
@@ -76,11 +78,13 @@ impl NoiseHandshake {
     }
 
     /// Static key of the peer (known after the second message on the client,
-    /// after the third on the server).
-    pub fn remote_static(&self) -> Option<PublicKey> {
-        self.state
+    /// after the third on the server); an error before that.
+    pub fn remote_static(&self) -> Result<PublicKey, Error> {
+        let key = self
+            .state
             .get_remote_static()
-            .and_then(|k| PublicKey::from_slice(k).ok())
+            .ok_or_else(|| Error::Handshake("peer sent no static key".into()))?;
+        PublicKey::from_slice(key)
     }
 
     /// Switch to transport mode, producing independent send / receive halves.
@@ -149,10 +153,11 @@ mod tests {
         let mut server = NoiseHandshake::responder(&server_keys)?;
 
         server.read(&client.write()?)?;
+        assert!(matches!(server.remote_static(), Err(Error::Handshake(_))));
         client.read(&server.write()?)?;
-        assert_eq!(client.remote_static(), Some(server_keys.public));
+        assert_eq!(client.remote_static()?, server_keys.public);
         server.read(&client.write()?)?;
-        assert_eq!(server.remote_static(), Some(client_keys.public));
+        assert_eq!(server.remote_static()?, client_keys.public);
 
         let (mut c_tx, mut c_rx) = client.into_transport()?;
         let (mut s_tx, mut s_rx) = server.into_transport()?;

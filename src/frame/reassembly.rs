@@ -113,7 +113,8 @@ impl Reassembler {
         if !header.fin {
             return Ok(None);
         }
-        let payload = self.partial.remove(&key).unwrap_or_default();
+        let payload = core::mem::take(buffer);
+        self.partial.remove(&key);
         Ok(Some(Assembled::Message {
             kind: header.kind,
             priority: header.priority,
