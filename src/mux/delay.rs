@@ -215,6 +215,12 @@ mod tests {
         Timestamp::from_micros(ms * MS)
     }
 
+    /// One 1000-byte chunk sent at `sent_ms` and acknowledged `rtt_ms` later.
+    fn round_trip(w: &mut DelayWindow, sent_ms: u64, rtt_ms: u64) {
+        w.on_sent(1000, at(sent_ms));
+        w.on_ack(1000, 100_000, at(sent_ms + rtt_ms));
+    }
+
     /// The window after one ack of `acked` bytes whose round trip is `latest_us`, with a base
     /// delay of 10 ms, starting from `cwnd`. `in_flight` is large unless the cap is under test.
     fn after_ack(
@@ -283,12 +289,10 @@ mod tests {
     fn one_late_sample_among_four_is_jitter() {
         let mut w = DelayWindow::new(1 << 20, MSS);
         for t in [0, 100, 200] {
-            w.on_sent(1000, at(t));
-            w.on_ack(1000, 100_000, at(t + 20));
+            round_trip(&mut w, t, 20);
         }
         let before = w.window();
-        w.on_sent(1000, at(300));
-        w.on_ack(1000, 100_000, at(400));
+        round_trip(&mut w, 300, 100);
         // The current delay is the lowest of the last four (20 ms): no queue, still growing.
         assert_eq!(w.window(), before + 1000);
     }
@@ -307,9 +311,7 @@ mod tests {
             (50, 60),
             (60, 60),
         ] {
-            let sent = at(t * 1000);
-            w.on_sent(1000, sent);
-            w.on_ack(1000, 100_000, sent + Duration::from_millis(rtt));
+            round_trip(&mut w, t * 1000, rtt);
             window.push(w.window());
         }
         // The 20 ms sample stays among the last four up to 30 s (jitter filter); from 40 s
@@ -324,8 +326,7 @@ mod tests {
     fn forgotten_chunks_do_not_lend_their_round_trip() {
         let mut w = DelayWindow::new(1 << 20, MSS);
         for t in [0, 100, 200] {
-            w.on_sent(1000, at(t));
-            w.on_ack(1000, 100_000, at(t + 20));
+            round_trip(&mut w, t, 20);
         }
         // A chunk lost with its connection; then a chunk a second, each acked after 20 ms.
         // Were the lost chunk remembered, every ack would be matched with the chunk sent a
@@ -334,8 +335,7 @@ mod tests {
         w.clear_in_flight();
         let mut window = Vec::new();
         for t in [1300, 2300, 3300, 4300] {
-            w.on_sent(1000, at(t));
-            w.on_ack(1000, 100_000, at(t + 20));
+            round_trip(&mut w, t, 20);
             window.push(w.window());
         }
         assert!(window[3] > window[2], "{window:?}");

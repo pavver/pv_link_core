@@ -169,6 +169,11 @@ impl Mux {
             return Some(encode_chunk(&header, &ack.to_le_bytes()));
         }
         let level = self.pick_level()?;
+        self.cut(level, now)
+    }
+
+    /// Cut the next chunk of the first message of `level` and account for it.
+    fn cut(&mut self, level: usize, now: Timestamp) -> Option<Vec<u8>> {
         let chunk_size = self.chunk_size;
         let queue = &mut self.levels[level];
         let pending = queue.front_mut()?;
