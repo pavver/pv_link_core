@@ -146,6 +146,7 @@ impl DelayWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     const CHUNK: usize = 16 * 1024;
 
@@ -204,5 +205,139 @@ mod tests {
         w.on_sent(4, now);
         w.on_ack(4, 4, now + Duration::from_millis(500));
         assert_eq!(w.window(), 8);
+    }
+
+    const MSS: usize = 1000;
+    const MS: u64 = 1000;
+    const ROOM: usize = 1 << 20;
+
+    fn at(ms: u64) -> Timestamp {
+        Timestamp::from_micros(ms * MS)
+    }
+
+    /// The window after one ack of `acked` bytes whose round trip is `latest_us`, with a base
+    /// delay of 10 ms, starting from `cwnd`. `in_flight` is large unless the cap is under test.
+    fn after_ack(
+        cwnd: usize,
+        slow_start: bool,
+        latest_us: u64,
+        acked: usize,
+        in_flight: usize,
+    ) -> usize {
+        let mut w = DelayWindow::new(1 << 20, MSS);
+        w.cwnd = cwnd;
+        w.slow_start = slow_start;
+        w.base
+            .push_back((Timestamp::default(), Duration::from_millis(10)));
+        let latest = Duration::from_micros(latest_us);
+        w.current.push_back(latest);
+        w.adjust(acked, in_flight, latest);
+        w.cwnd
+    }
+
+    #[test]
+    fn a_queue_above_target_shrinks_by_its_share_of_half_the_ack() {
+        // Queuing 45 ms = 1.5 x target: 100000 - 2000 * 0.5 / 2.
+        assert_eq!(after_ack(100_000, false, 55_000, 2000, ROOM), 99_500);
+        // Queuing 90 ms = 3 x target: the cut is capped at half the ack.
+        assert_eq!(after_ack(100_000, false, 100_000, 2000, ROOM), 99_000);
+    }
+
+    #[test]
+    fn slow_start_adds_the_ack_while_the_queue_stays_short() {
+        assert_eq!(after_ack(50_000, true, 10_000, 2000, ROOM), 52_000);
+    }
+
+    #[test]
+    fn at_three_quarters_of_target_slow_start_ends() {
+        // Queuing 22.5 ms = 0.75 x target: 50000 + 0.25 * 2000 * 1000 / 50000.
+        assert_eq!(after_ack(50_000, true, 32_500, 2000, ROOM), 50_010);
+    }
+
+    #[test]
+    fn after_slow_start_growth_is_about_a_chunk_per_round_trip() {
+        // No queuing: 50000 + 2000 * 1000 / 50000.
+        assert_eq!(after_ack(50_000, false, 10_000, 2000, ROOM), 50_040);
+        // Queuing 15 ms = 0.5 x target: 50000 + 0.5 * 2000 * 1000 / 50000.
+        assert_eq!(after_ack(50_000, false, 25_000, 2000, ROOM), 50_020);
+    }
+
+    #[test]
+    fn growth_stops_two_chunks_above_the_bytes_in_flight() {
+        // Slow start wants 52000; 49000 in flight + 2 chunks caps it at 51000.
+        assert_eq!(after_ack(50_000, true, 10_000, 2000, 49_000), 51_000);
+    }
+
+    #[test]
+    fn an_ack_takes_the_sample_of_the_chunk_it_completes() {
+        let mut w = DelayWindow::new(1 << 20, MSS);
+        let start = w.window();
+        w.on_sent(10, at(0));
+        w.on_sent(10, at(5));
+        w.on_ack(10, 100_000, at(20));
+        // First sample: no queuing yet, slow start adds the 10 bytes.
+        assert_eq!(w.window(), start + 10);
+    }
+
+    #[test]
+    fn one_late_sample_among_four_is_jitter() {
+        let mut w = DelayWindow::new(1 << 20, MSS);
+        for t in [0, 100, 200] {
+            w.on_sent(1000, at(t));
+            w.on_ack(1000, 100_000, at(t + 20));
+        }
+        let before = w.window();
+        w.on_sent(1000, at(300));
+        w.on_ack(1000, 100_000, at(400));
+        // The current delay is the lowest of the last four (20 ms): no queue, still growing.
+        assert_eq!(w.window(), before + 1000);
+    }
+
+    #[test]
+    fn a_slower_route_becomes_the_base_within_a_minute() {
+        let mut w = DelayWindow::new(1 << 20, MSS);
+        // 20 ms at 0 s, then 60 ms every 10 s, each sample in a bucket of its own.
+        let mut window = Vec::new();
+        for (t, rtt) in [
+            (0, 20),
+            (10, 60),
+            (20, 60),
+            (30, 60),
+            (40, 60),
+            (50, 60),
+            (60, 60),
+        ] {
+            let sent = at(t * 1000);
+            w.on_sent(1000, sent);
+            w.on_ack(1000, 100_000, sent + Duration::from_millis(rtt));
+            window.push(w.window());
+        }
+        // The 20 ms sample stays among the last four up to 30 s (jitter filter); from 40 s
+        // the current delay is 60 ms over a 20 ms base, and at 60 s the base is 60 ms too.
+        assert!(window[3] > window[2], "{window:?}");
+        assert!(window[4] < window[3], "{window:?}");
+        assert!(window[5] < window[4], "{window:?}");
+        assert!(window[6] > window[5], "{window:?}");
+    }
+
+    #[test]
+    fn forgotten_chunks_do_not_lend_their_round_trip() {
+        let mut w = DelayWindow::new(1 << 20, MSS);
+        for t in [0, 100, 200] {
+            w.on_sent(1000, at(t));
+            w.on_ack(1000, 100_000, at(t + 20));
+        }
+        // A chunk lost with its connection; then a chunk a second, each acked after 20 ms.
+        // Were the lost chunk remembered, every ack would be matched with the chunk sent a
+        // second earlier, and four such samples in a row would read as a queue.
+        w.on_sent(1000, at(300));
+        w.clear_in_flight();
+        let mut window = Vec::new();
+        for t in [1300, 2300, 3300, 4300] {
+            w.on_sent(1000, at(t));
+            w.on_ack(1000, 100_000, at(t + 20));
+            window.push(w.window());
+        }
+        assert!(window[3] > window[2], "{window:?}");
     }
 }

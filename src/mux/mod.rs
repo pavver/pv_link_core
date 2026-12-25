@@ -477,4 +477,179 @@ mod tests {
         assert_eq!(drain(&mut mux)?[0].kind, ChunkKind::Event);
         Ok(())
     }
+
+    #[test]
+    fn limits_take_the_exact_size_and_refuse_one_more() -> Result<(), Error> {
+        let mut mux = Mux::new(8, 5, 16, 0);
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 16])?;
+        assert_eq!(
+            push(&mut mux, ChunkKind::Event, Priority::Bulk, 0, vec![0; 17]),
+            Err(Error::TooLarge { max: 16 })
+        );
+        mux.send_control(ChunkKind::Pong, 0, &[1])?;
+        mux.send_control(ChunkKind::Pong, 0, &[0; 8])?;
+        assert_eq!(
+            mux.send_control(ChunkKind::Pong, 0, &[0; 9]),
+            Err(Error::TooLarge { max: 8 })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_level_fills_exactly_to_its_capacity() -> Result<(), Error> {
+        // 5 chunks per level: 2 + 3 fit exactly, one more chunk does not.
+        let mut mux = Mux::new(4, 5, 1 << 20, 0);
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 8])?;
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 12])?;
+        let back = push(&mut mux, ChunkKind::Event, Priority::Normal, 7, vec![3; 4])?;
+        assert_eq!(
+            back,
+            Push::Full(Message {
+                kind: ChunkKind::Event,
+                priority: Priority::Normal,
+                id: 7,
+                payload: vec![3; 4],
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn closing_flushes_queued_data_and_takes_no_more() -> Result<(), Error> {
+        let mut mux = Mux::new(4, 100, 1 << 20, 0);
+        assert!(!mux.is_closing());
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 8])?;
+        mux.begin_close();
+        assert!(mux.is_closing());
+        assert_eq!(
+            push(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 4]),
+            Err(Error::Closed)
+        );
+        assert_eq!(drain(&mut mux)?.len(), 2);
+        // Control frames still go out while closing.
+        mux.send_control(ChunkKind::Close, 0, &[0])?;
+        assert_eq!(drain(&mut mux)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_drops_everything() -> Result<(), Error> {
+        let mut mux = Mux::new(4, 100, 1 << 20, 0);
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 8])?;
+        mux.record_received(4);
+        mux.shutdown();
+        assert!(mux.is_closing());
+        assert!(mux.is_drained());
+        assert_eq!(mux.next_chunk(NOW), None);
+        assert_eq!(
+            push(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 4]),
+            Err(Error::Closed)
+        );
+        assert_eq!(
+            mux.send_control(ChunkKind::Pong, 0, &[0]),
+            Err(Error::Closed)
+        );
+        mux.record_received(4);
+        assert!(mux.is_drained());
+        Ok(())
+    }
+
+    #[test]
+    fn drained_means_no_data_no_control_and_no_ack_left() -> Result<(), Error> {
+        let mut mux = Mux::new(4, 100, 1 << 20, 0);
+        assert!(mux.is_drained());
+        queued(&mut mux, ChunkKind::Event, Priority::Normal, 0, vec![0; 4])?;
+        assert!(!mux.is_drained());
+        drain(&mut mux)?;
+        assert!(mux.is_drained());
+        mux.send_control(ChunkKind::Pong, 0, &[0])?;
+        assert!(!mux.is_drained());
+        drain(&mut mux)?;
+        mux.record_received(3);
+        assert!(!mux.is_drained());
+        drain(&mut mux)?;
+        assert!(mux.is_drained());
+        Ok(())
+    }
+
+    #[test]
+    fn the_last_short_chunk_waits_for_exactly_its_room() -> Result<(), Error> {
+        // Window 8, chunks 4 + 4 + 2.
+        let mut mux = Mux::new(4, 100, 1 << 20, 8);
+        queued(
+            &mut mux,
+            ChunkKind::StreamItem,
+            Priority::Bulk,
+            1,
+            vec![0; 10],
+        )?;
+        assert_eq!(drain(&mut mux)?.len(), 2);
+        mux.release(1, NOW)?; // 7 in flight: 2 more would make 9
+        assert_eq!(drain(&mut mux)?.len(), 0);
+        mux.release(1, NOW)?; // 6 in flight: 2 more make 8
+        assert_eq!(drain(&mut mux)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn every_round_keeps_the_weights() -> Result<(), Error> {
+        let mut mux = Mux::new(4, 1000, 1 << 20, 0);
+        for (i, p) in Priority::ALL.iter().enumerate() {
+            queued(
+                &mut mux,
+                ChunkKind::Response,
+                *p,
+                i as u32 + 1,
+                vec![0; 160],
+            )?;
+        }
+        let headers = drain(&mut mux)?;
+        for round in headers.chunks(15).take(3) {
+            let count = |p| round.iter().filter(|h| h.priority == p).count();
+            assert_eq!(
+                [
+                    count(Priority::RealTime),
+                    count(Priority::Normal),
+                    count(Priority::Stream),
+                    count(Priority::Bulk)
+                ],
+                [8, 4, 2, 1]
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn acknowledged_round_trips_open_the_window() -> Result<(), Error> {
+        // 512 KiB window, 16 KiB chunks: it starts at 32 KiB, two chunks.
+        let mut mux = Mux::new(16 * 1024, 1000, 1 << 20, 512 * 1024);
+        queued(
+            &mut mux,
+            ChunkKind::StreamItem,
+            Priority::Bulk,
+            1,
+            vec![0; 1 << 20],
+        )?;
+        assert_eq!(drain(&mut mux)?.len(), 2);
+        mux.release(32 * 1024, Timestamp::from_micros(20_000))?;
+        // Slow start: the acknowledged 32 KiB are added to the window.
+        assert_eq!(drain(&mut mux)?.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn without_a_window_acks_change_nothing_but_the_count() -> Result<(), Error> {
+        let mut mux = Mux::new(4, 100, 1 << 20, 0);
+        queued(
+            &mut mux,
+            ChunkKind::StreamItem,
+            Priority::Bulk,
+            1,
+            vec![0; 40],
+        )?;
+        assert_eq!(drain(&mut mux)?.len(), 10);
+        mux.release(40, Timestamp::from_micros(20_000))?;
+        assert!(mux.release(1, NOW).is_err());
+        Ok(())
+    }
 }
