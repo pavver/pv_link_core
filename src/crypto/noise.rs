@@ -144,6 +144,7 @@ impl NoiseReceiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::{HEADER_LEN, MAX_CHUNK_SIZE, MAX_LINK_MESSAGE};
 
     #[test]
     fn xx_handshake_exchanges_static_keys() -> Result<(), Error> {
@@ -182,6 +183,36 @@ mod tests {
         let mut sealed = c_tx.encrypt(b"secret")?;
         sealed[0] ^= 1;
         assert!(s_rx.decrypt(&sealed).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_handshake_is_finished_after_three_messages_on_both_sides() -> Result<(), Error> {
+        let mut client = NoiseHandshake::initiator(&Keypair::generate()?)?;
+        let mut server = NoiseHandshake::responder(&Keypair::generate()?)?;
+        assert!(!client.is_finished() && !server.is_finished());
+        server.read(&client.write()?)?;
+        client.read(&server.write()?)?;
+        assert!(!server.is_finished());
+        server.read(&client.write()?)?;
+        assert!(client.is_finished() && server.is_finished());
+        Ok(())
+    }
+
+    #[test]
+    fn the_largest_chunk_fills_one_noise_message_and_no_more() -> Result<(), Error> {
+        let mut client = NoiseHandshake::initiator(&Keypair::generate()?)?;
+        let mut server = NoiseHandshake::responder(&Keypair::generate()?)?;
+        server.read(&client.write()?)?;
+        client.read(&server.write()?)?;
+        server.read(&client.write()?)?;
+        let (mut tx, _) = client.into_transport()?;
+        let largest = vec![0u8; HEADER_LEN + MAX_CHUNK_SIZE];
+        assert_eq!(tx.encrypt(&largest)?.len(), MAX_LINK_MESSAGE);
+        assert!(
+            tx.encrypt(&vec![0u8; HEADER_LEN + MAX_CHUNK_SIZE + 1])
+                .is_err()
+        );
         Ok(())
     }
 }

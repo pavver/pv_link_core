@@ -207,4 +207,15 @@ mod tests {
         assert!(!format!("{:?}", kp).contains(&format!("{:?}", kp.secret.as_bytes())));
         Ok(())
     }
+
+    #[test]
+    fn keys_show_their_fingerprint_and_secrets_show_nothing() {
+        let key = PublicKey([7u8; KEY_LEN]);
+        let fp = "DD6J-OYAC-CVSZ-J44B";
+        assert_eq!(key.fingerprint(), fp);
+        assert_eq!(format!("{key}"), fp);
+        assert_eq!(format!("{key:?}"), format!("PublicKey({fp})"));
+        let secret = SecretKey::from_bytes([9u8; KEY_LEN]);
+        assert_eq!(format!("{secret:?}"), "SecretKey(<redacted>)");
+    }
 }

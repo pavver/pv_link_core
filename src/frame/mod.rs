@@ -129,4 +129,12 @@ mod tests {
             assert_eq!(priority.is_flow_controlled(), flow, "{priority:?}");
         }
     }
+
+    #[test]
+    fn the_defaults_are_the_documented_ones() {
+        assert_eq!(DEFAULT_CHUNK_SIZE, 16 * 1024);
+        assert_eq!(DEFAULT_MAX_MESSAGE_SIZE, 4 * 1024 * 1024);
+        assert_eq!(DEFAULT_FLOW_WINDOW, 512 * 1024);
+        assert_eq!(DEFAULT_MAX_PARTIAL_MESSAGES, 64);
+    }
 }

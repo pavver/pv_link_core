@@ -282,4 +282,12 @@ mod tests {
         assert!(payload.is_empty());
         Ok(())
     }
+
+    #[test]
+    fn chunk_count_is_at_least_one() {
+        assert_eq!(chunk_count(0, 8), 1);
+        assert_eq!(chunk_count(10, 0), 1);
+        assert_eq!(chunk_count(16, 8), 2);
+        assert_eq!(chunk_count(17, 8), 3);
+    }
 }

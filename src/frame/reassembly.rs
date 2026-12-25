@@ -280,4 +280,45 @@ mod tests {
         assert!(r.feed(h, p).is_err());
         Ok(())
     }
+
+    #[test]
+    fn a_message_of_exactly_the_maximum_size_is_accepted_and_one_byte_more_is_not()
+    -> Result<(), Error> {
+        for chunk in [8, 16] {
+            let mut r = Reassembler::new(16, 4);
+            let exact = split_message(ChunkKind::Request, Priority::Normal, 1, &[5; 16], chunk);
+            assert!(matches!(
+                feed_all(&mut r, &exact)?.as_slice(),
+                [Assembled::Message { payload, .. }] if payload.len() == 16
+            ));
+            let over = split_message(ChunkKind::Request, Priority::Normal, 2, &[5; 17], chunk + 1);
+            assert!(matches!(
+                feed_all(&mut r, &over)?.as_slice(),
+                [Assembled::TooLarge { id: 2, .. }]
+            ));
+            assert_eq!(r.pending(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_oversized_first_chunk_discards_the_rest_of_its_message() -> Result<(), Error> {
+        let mut r = Reassembler::new(16, 4);
+        let half = split_message(ChunkKind::Request, Priority::Normal, 1, &[0; 8], 4);
+        let (h, p) = ChunkHeader::parse(&half[0])?;
+        assert_eq!(r.feed(h, p)?, None);
+        assert_eq!(r.pending(), 1);
+
+        let big = split_message(ChunkKind::Request, Priority::Normal, 2, &[0; 40], 20);
+        let (h, p) = ChunkHeader::parse(&big[0])?;
+        assert!(matches!(
+            r.feed(h, p)?,
+            Some(Assembled::TooLarge { id: 2, .. })
+        ));
+        assert_eq!(r.pending(), 2);
+        let (h, p) = ChunkHeader::parse(&big[1])?;
+        assert_eq!(r.feed(h, p)?, None);
+        assert_eq!(r.pending(), 1);
+        Ok(())
+    }
 }
