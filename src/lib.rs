@@ -23,7 +23,10 @@ extern crate std;
 pub mod crypto;
 pub mod error;
 pub mod frame;
+pub mod mux;
+pub mod time;
 
 pub use crypto::{Keypair, PublicKey, fingerprint};
 pub use error::Error;
 pub use frame::{CloseReason, MAX_LINK_MESSAGE, Priority};
+pub use time::Timestamp;
