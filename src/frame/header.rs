@@ -14,21 +14,21 @@ pub const FLAG_FIN: u8 = 0b0000_0001;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum ChunkKind {
-    /// Client → server request, `id > 0`.
+    /// Request in either direction, `id > 0` (odd for dialer, even for acceptor).
     Request = 1,
-    /// Server → client single response, same `id` as the request.
+    /// Single response to a request, same `id` as the request.
     Response = 2,
-    /// Server → client element of a streamed response.
+    /// Element of a streamed response (peer's `id`) or request upload body (sender's `id`).
     StreamItem = 3,
-    /// Server → client end of a streamed response (empty payload or error payload).
+    /// End of a streamed response or request upload body (empty payload or error payload).
     StreamEnd = 4,
-    /// Server → client uncorrelated event, `id = 0`.
+    /// Uncorrelated event in either direction, `id = 0`.
     Event = 5,
-    /// Client → server uncorrelated event, `id = 0`.
+    /// Legacy wire code for an uncorrelated event, `id = 0`; treated as `Event`.
     ClientEvent = 6,
-    /// Client → server: cancel request / stream `id`.
+    /// Cancel request / stream `id` (sent by the request owner).
     Cancel = 7,
-    /// Server → client: transport-level failure while processing request `id`.
+    /// Transport-level failure while processing request `id`.
     Error = 8,
     /// Heartbeat request; payload is a u64 LE timestamp.
     Ping = 9,
