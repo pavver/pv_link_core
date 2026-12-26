@@ -1,16 +1,18 @@
 //! The client side of connection setup.
 
 use super::{
-    Established, Keyed, PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, SetupError, after_sending,
-    answer_noise, client_code, end_on_error, expect_text, open_auth, out_of_turn, seal_auth,
-    server_code,
+    Established, Keyed, PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, SetupError, TRANSPORT_VERSION,
+    after_sending, answer_noise, client_code, end_on_error, expect_text, finish_settings,
+    open_auth, out_of_turn, seal_auth, seal_settings, server_code,
 };
 use crate::crypto::{Keypair, NoiseHandshake, PublicKey};
 use crate::error::Error;
+use crate::frame::Limits;
 use crate::link::LinkMessage;
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::mem;
 
 /// What the client adapter must do next.
@@ -39,6 +41,10 @@ enum State {
         credentials_sent: bool,
     },
     NeedCredentials(Keyed),
+    AwaitSettings {
+        keyed: Keyed,
+        payload: Vec<u8>,
+    },
     Done(Established),
     /// Ends with this error once the queued messages are out.
     Fail(SetupError),
@@ -58,24 +64,25 @@ pub struct ClientSetup<'k> {
     version: String,
     key: &'k Keypair,
     pinned: Option<PublicKey>,
-    chunk_size: usize,
+    limits: Limits,
     #[cfg(feature = "insecure-plain")]
     plain: bool,
 }
 
 impl<'k> ClientSetup<'k> {
     /// `key` is the device's static key; `pinned` the server key it must present, if known
-    /// (none: trust on first use). Auth messages must fit `chunk_size`.
+    /// (none: trust on first use). `limits` are advertised in `Settings`; auth messages must fit
+    /// `limits.max_chunk`.
     pub fn new(
         protocol_name: &str,
         protocol_version: &str,
         key: &'k Keypair,
         pinned: Option<PublicKey>,
-        chunk_size: usize,
+        limits: Limits,
     ) -> Self {
         let mut outbox = VecDeque::new();
         outbox.push_back(LinkMessage::Text(format!(
-            "{protocol_name} {protocol_version}"
+            "{protocol_name} {protocol_version} {TRANSPORT_VERSION}"
         )));
         Self {
             state: State::AwaitVersion,
@@ -83,7 +90,7 @@ impl<'k> ClientSetup<'k> {
             version: protocol_version.to_string(),
             key,
             pinned,
-            chunk_size,
+            limits,
             #[cfg(feature = "insecure-plain")]
             plain: false,
         }
@@ -132,7 +139,10 @@ impl<'k> ClientSetup<'k> {
             State::AwaitAuth {
                 keyed,
                 credentials_sent,
-            } => on_auth(keyed, message, credentials_sent),
+            } => self.on_auth(keyed, message, credentials_sent),
+            State::AwaitSettings { keyed, payload } => {
+                finish_settings(keyed, payload, message).map(State::Done)
+            }
             _ => Err(out_of_turn("on_message")),
         };
         self.state = next?;
@@ -149,7 +159,8 @@ impl<'k> ClientSetup<'k> {
         let State::NeedHello(mut keyed) = mem::replace(&mut self.state, State::Over) else {
             return Err(out_of_turn("hello"));
         };
-        let message = seal_auth(&mut keyed.tx, client_code::HELLO, payload, self.chunk_size)?;
+        let chunk = self.limits.max_chunk as usize;
+        let message = seal_auth(&mut keyed.tx, client_code::HELLO, payload, chunk)?;
         self.outbox.push_back(message);
         self.state = State::AwaitAuth {
             keyed,
@@ -170,7 +181,8 @@ impl<'k> ClientSetup<'k> {
         };
         let credentials = credentials.ok_or(SetupError::NoCredentials)?;
         let code = client_code::CREDENTIALS;
-        let message = seal_auth(&mut keyed.tx, code, credentials, self.chunk_size)?;
+        let chunk = self.limits.max_chunk as usize;
+        let message = seal_auth(&mut keyed.tx, code, credentials, chunk)?;
         self.outbox.push_back(message);
         self.state = State::AwaitAuth {
             keyed,
@@ -233,19 +245,28 @@ impl<'k> ClientSetup<'k> {
             _ => State::NeedHello(keyed),
         }
     }
-}
-
-/// The server's answer to the hello or to the credentials.
-fn on_auth(
-    mut keyed: Keyed,
-    message: LinkMessage,
-    credentials_sent: bool,
-) -> Result<State, SetupError> {
-    let (code, body) = open_auth(&mut keyed.rx, message)?;
-    match code {
-        server_code::CREDENTIALS_REQUIRED if !credentials_sent => Ok(State::NeedCredentials(keyed)),
-        server_code::ACCEPTED => Ok(State::Done(keyed.established(body))),
-        server_code::REJECTED => Err(SetupError::Rejected { reason: body }),
-        other => Err(Error::Protocol(format!("unexpected auth code {other}")).into()),
+    /// The server's answer to the hello or to the credentials.
+    fn on_auth(
+        &mut self,
+        mut keyed: Keyed,
+        message: LinkMessage,
+        credentials_sent: bool,
+    ) -> Result<State, SetupError> {
+        let (code, body) = open_auth(&mut keyed.rx, message)?;
+        match code {
+            server_code::CREDENTIALS_REQUIRED if !credentials_sent => {
+                Ok(State::NeedCredentials(keyed))
+            }
+            server_code::ACCEPTED => {
+                self.outbox
+                    .push_back(seal_settings(&mut keyed.tx, self.limits)?);
+                Ok(State::AwaitSettings {
+                    keyed,
+                    payload: body,
+                })
+            }
+            server_code::REJECTED => Err(SetupError::Rejected { reason: body }),
+            other => Err(Error::Protocol(format!("unexpected auth code {other}")).into()),
+        }
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame::{HEADER_LEN, Limits};
 use crate::setup::tests::{establish, sealed_chunk};
 use alloc::vec;
 
@@ -16,11 +17,19 @@ fn config() -> SessionConfig {
     }
 }
 
+fn limits_of(cfg: SessionConfig) -> Limits {
+    Limits {
+        max_chunk: cfg.chunk_size as u32,
+        max_message: cfg.max_message_size as u32,
+        max_partial: cfg.max_partial_messages as u32,
+    }
+}
+
 fn pair(client_cfg: SessionConfig, server_cfg: SessionConfig) -> (Session, Session) {
     let (c, s) = establish();
     (
-        Session::new(c.tx, c.rx, client_cfg, T0),
-        Session::new(s.tx, s.rx, server_cfg, T0),
+        Session::new(c.tx, c.rx, client_cfg, limits_of(server_cfg), T0),
+        Session::new(s.tx, s.rx, server_cfg, limits_of(client_cfg), T0),
     )
 }
 
@@ -91,7 +100,10 @@ fn oversized_inbound_message_emits_too_large() {
     let sender_cfg = config();
     let mut receiver_cfg = config();
     receiver_cfg.max_message_size = 20;
-    let (mut client, mut server) = pair(sender_cfg, receiver_cfg);
+    let (c, s) = establish();
+    // Client ignores the receiver's smaller limit; the receiver's reassembler must still enforce it.
+    let mut client = Session::new(c.tx, c.rx, sender_cfg, limits_of(sender_cfg), T0);
+    let mut server = Session::new(s.tx, s.rx, receiver_cfg, limits_of(sender_cfg), T0);
 
     let big = msg(ChunkKind::Request, Priority::Normal, 7, vec![9u8; 40]);
     assert_eq!(client.push(big), Ok(Push::Queued));
@@ -107,13 +119,62 @@ fn oversized_inbound_message_emits_too_large() {
 }
 
 #[test]
+fn sender_cuts_chunks_to_smaller_peer_max_chunk() {
+    let mut sender_cfg = config();
+    sender_cfg.chunk_size = 1024;
+    sender_cfg.max_message_size = 4096;
+    let mut peer_cfg = sender_cfg;
+    peer_cfg.chunk_size = 128;
+    let (mut client, mut server) = pair(sender_cfg, peer_cfg);
+
+    let payload: Vec<u8> = (0..300).map(|i| (i % 251) as u8).collect();
+    let message = msg(ChunkKind::Request, Priority::Normal, 1, payload);
+    assert_eq!(client.push(message.clone()), Ok(Push::Queued));
+
+    let sent = pump_one_way(&mut client, &mut server, T0);
+    // 300 bytes cut at 128 -> 3 chunks: 128, 128, 44 payload bytes (+ 8-byte header + 16-byte AEAD tag).
+    let lengths: Vec<usize> = sent
+        .iter()
+        .map(|tx| match tx {
+            Transmit::Chunk { bytes, .. } => bytes.len(),
+            Transmit::Last(bytes) => bytes.len(),
+        })
+        .collect();
+    assert_eq!(
+        lengths,
+        vec![
+            HEADER_LEN + 128 + 16,
+            HEADER_LEN + 128 + 16,
+            HEADER_LEN + 44 + 16
+        ]
+    );
+    assert_eq!(drain_events(&mut server), vec![Event::Message(message)]);
+}
+
+#[test]
+fn sender_refuses_message_above_peer_max_message() {
+    let mut sender_cfg = config();
+    sender_cfg.chunk_size = 256;
+    sender_cfg.max_message_size = 4096;
+    let mut peer_cfg = sender_cfg;
+    peer_cfg.max_message_size = 200;
+    let (mut client, _server) = pair(sender_cfg, peer_cfg);
+
+    let fits = msg(ChunkKind::Request, Priority::Normal, 1, vec![1u8; 200]);
+    assert_eq!(client.push(fits), Ok(Push::Queued));
+
+    let too_big = msg(ChunkKind::Request, Priority::Normal, 2, vec![2u8; 201]);
+    assert_eq!(client.push(too_big), Err(Error::TooLarge { max: 200 }));
+}
+
+#[test]
 fn heartbeat_ping_carries_ms_timestamp_and_pong_measures_rtt() {
     let cfg = config();
     let ping_time = T0 + cfg.heartbeat_interval;
 
     // Inspect the raw plaintext Ping chunk on the wire.
     let (c, mut s) = establish();
-    let mut probe = Session::new(c.tx, c.rx, cfg, T0);
+    let mut probe = Session::new(c.tx, c.rx, cfg, limits_of(cfg), T0);
     probe.on_timeout(ping_time);
     let Transmit::Chunk { bytes, freed } = probe
         .poll_transmit(ping_time)
@@ -274,16 +335,17 @@ fn protocol_violations_abort_with_protocol_error() {
         reason: CloseReason::ProtocolError,
         by_peer: false,
     };
-    let cases: [fn(&mut TxCipher) -> LinkMessage; 4] = [
+    let cases: [fn(&mut TxCipher) -> LinkMessage; 5] = [
         |_| LinkMessage::Text("unexpected".into()),
         |tx| sealed_chunk(tx, ChunkKind::Auth, true, &[1]),
+        |tx| sealed_chunk(tx, ChunkKind::Settings, true, &[0; 12]),
         |tx| sealed_chunk(tx, ChunkKind::WindowUpdate, true, &[1, 2]),
         |_| LinkMessage::Binary(vec![0xFF; 32]),
     ];
 
     for make_bad in cases {
         let (mut c, s) = establish();
-        let mut server = Session::new(s.tx, s.rx, cfg, T0);
+        let mut server = Session::new(s.tx, s.rx, cfg, limits_of(cfg), T0);
         let bad = make_bad(&mut c.tx);
         assert!(server.on_message(bad, T0).is_err());
         assert_eq!(
@@ -422,13 +484,14 @@ fn a_control_frame_reaches_the_peer() {
 #[test]
 fn a_normal_message_overtakes_queued_bulk_data() {
     let mut cfg = config();
-    cfg.chunk_size = 16 * 1024;
-    cfg.max_message_size = 4 << 20;
+    // Small sizes keep the test fast under miri; only the chunk count matters.
+    cfg.chunk_size = 256;
+    cfg.max_message_size = 64 * 1024;
     cfg.queue_capacity = 512;
     cfg.flow_window = 0;
     let (mut client, mut server) = pair(cfg, cfg);
 
-    let bulk_size = 3 << 20; // 3 MiB = 192 chunks of 16 KiB
+    let bulk_size = 48 * 1024; // 192 chunks of 256 bytes
     let bulk_chunks = bulk_size / cfg.chunk_size;
     let bulk = msg(
         ChunkKind::StreamItem,

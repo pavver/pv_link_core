@@ -2,11 +2,12 @@
 
 use super::{
     AuthDecision, Established, Keyed, PROTOCOL_ACCEPTED, PROTOCOL_REJECTED, SetupError,
-    after_sending, answer_noise, client_code, end_on_error, expect_binary, expect_text, open_auth,
-    out_of_turn, seal_auth, server_code,
+    TRANSPORT_VERSION, after_sending, answer_noise, client_code, end_on_error, expect_binary,
+    expect_text, finish_settings, open_auth, out_of_turn, seal_auth, seal_settings, server_code,
 };
 use crate::crypto::{Keypair, NoiseHandshake, PublicKey};
 use crate::error::Error;
+use crate::frame::Limits;
 use crate::link::LinkMessage;
 use alloc::collections::VecDeque;
 use alloc::format;
@@ -63,6 +64,10 @@ enum State {
         keyed: Keyed,
         stage: Stage,
     },
+    AwaitSettings {
+        keyed: Keyed,
+        payload: Vec<u8>,
+    },
     /// Done once the queued messages are out.
     Done(Established),
     /// Ends with this error once the queued messages are out.
@@ -83,18 +88,19 @@ pub struct ServerSetup<'k> {
     name: String,
     version: String,
     key: &'k Keypair,
-    chunk_size: usize,
+    limits: Limits,
     #[cfg(feature = "insecure-plain")]
     plain: bool,
 }
 
 impl<'k> ServerSetup<'k> {
-    /// `key` is the server's static key. Auth messages must fit `chunk_size`.
+    /// `key` is the server's static key. `limits` are advertised in `Settings`; auth messages must
+    /// fit `limits.max_chunk`.
     pub fn new(
         protocol_name: &str,
         protocol_version: &str,
         key: &'k Keypair,
-        chunk_size: usize,
+        limits: Limits,
     ) -> Self {
         Self {
             state: State::AwaitVersion,
@@ -102,7 +108,7 @@ impl<'k> ServerSetup<'k> {
             name: protocol_name.to_string(),
             version: protocol_version.to_string(),
             key,
-            chunk_size,
+            limits,
             #[cfg(feature = "insecure-plain")]
             plain: false,
         }
@@ -151,6 +157,9 @@ impl<'k> ServerSetup<'k> {
             #[cfg(feature = "insecure-plain")]
             State::AwaitPlainKey => self.on_plain_key(message),
             State::AwaitAuth { keyed, stage } => on_auth(keyed, stage, message),
+            State::AwaitSettings { keyed, payload } => {
+                finish_settings(keyed, payload, message).map(State::Done)
+            }
             _ => Err(out_of_turn("on_message")),
         };
         self.state = next?;
@@ -201,7 +210,7 @@ impl<'k> ServerSetup<'k> {
         else {
             return Err(out_of_turn("decide"));
         };
-        let chunk = self.chunk_size;
+        let chunk = self.limits.max_chunk as usize;
         let decision = match (stage, decision) {
             (Stage::Credentials, AuthDecision::CredentialsRequired) => {
                 AuthDecision::Rejected { reason: Vec::new() }
@@ -222,7 +231,9 @@ impl<'k> ServerSetup<'k> {
                 let code = server_code::ACCEPTED;
                 self.outbox
                     .push_back(seal_auth(&mut keyed.tx, code, &payload, chunk)?);
-                State::Done(keyed.established(payload))
+                self.outbox
+                    .push_back(seal_settings(&mut keyed.tx, self.limits)?);
+                State::AwaitSettings { keyed, payload }
             }
             AuthDecision::Rejected { reason } => {
                 let code = server_code::REJECTED;
@@ -236,9 +247,16 @@ impl<'k> ServerSetup<'k> {
 
     fn on_version(&mut self, message: LinkMessage) -> Result<State, SetupError> {
         let hello = expect_text(message)?;
-        let (name, version) = hello.split_once(' ').unwrap_or((&hello, ""));
-        let version = version.trim();
-        if name != self.name || version != self.version {
+        let mut parts = hello.trim().split(' ');
+        let name = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
+        let token = parts.next();
+        let extra = parts.next();
+        if name != self.name
+            || version != self.version
+            || token != Some(TRANSPORT_VERSION)
+            || extra.is_some()
+        {
             let reply = format!("{PROTOCOL_REJECTED} {}", self.version);
             self.outbox.push_back(LinkMessage::Text(reply));
             return Ok(State::Fail(SetupError::VersionMismatch {

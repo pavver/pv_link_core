@@ -1,11 +1,21 @@
 use super::*;
 use crate::crypto::{Keypair, NoiseHandshake, RxCipher, TxCipher};
-use crate::frame::{ChunkHeader, ChunkKind, Priority, encode_chunk};
+use crate::frame::{ChunkHeader, ChunkKind, Limits, Priority, encode_chunk};
 use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::vec;
 
-const CHUNK: usize = 1024;
+const CLIENT_LIMITS: Limits = Limits {
+    max_chunk: 1024,
+    max_message: 16 * 1024,
+    max_partial: 8,
+};
+
+const SERVER_LIMITS: Limits = Limits {
+    max_chunk: 4096,
+    max_message: 64 * 1024,
+    max_partial: 16,
+};
 
 /// How one side of a setup ended.
 #[derive(Debug)]
@@ -69,6 +79,7 @@ impl Turn {
 
 fn client_turn(
     client: &mut ClientSetup,
+    hello: &[u8],
     credentials: Option<&[u8]>,
     inbox: &mut VecDeque<LinkMessage>,
     sent: &mut Vec<(bool, LinkMessage)>,
@@ -82,7 +93,7 @@ fn client_turn(
             Some(message) => Turn::after(client.on_message(message)),
             None => Turn::Blocked,
         },
-        Ok(ClientNext::Hello) => Turn::after(client.hello(b"hi")),
+        Ok(ClientNext::Hello) => Turn::after(client.hello(hello)),
         Ok(ClientNext::Credentials) => Turn::after(client.credentials(credentials)),
         Ok(ClientNext::Done(established)) => Turn::Ended(Outcome::Done(established)),
         Err(error) => Turn::Ended(Outcome::Failed(error)),
@@ -123,6 +134,16 @@ fn run(
     client: &mut ClientSetup,
     server: &mut ServerSetup,
     credentials: Option<&[u8]>,
+    hook: impl FnMut(Asked, &[u8]) -> Option<AuthDecision>,
+) -> Run {
+    run_with_hello(client, server, b"hi", credentials, hook)
+}
+
+fn run_with_hello(
+    client: &mut ClientSetup,
+    server: &mut ServerSetup,
+    hello: &[u8],
+    credentials: Option<&[u8]>,
     mut hook: impl FnMut(Asked, &[u8]) -> Option<AuthDecision>,
 ) -> Run {
     let mut out = Run {
@@ -137,7 +158,7 @@ fn run(
         let mut acted = false;
         while client_open {
             let before = out.sent.len();
-            match client_turn(client, credentials, &mut to_client, &mut out.sent) {
+            match client_turn(client, hello, credentials, &mut to_client, &mut out.sent) {
                 Turn::Acted => acted = true,
                 Turn::Blocked => break,
                 Turn::Ended(outcome) => (out.client, client_open) = (outcome, false),
@@ -166,8 +187,8 @@ fn default_run(
     hook: impl FnMut(Asked, &[u8]) -> Option<AuthDecision>,
 ) -> Run {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     run(&mut client, &mut server, credentials, hook)
 }
 
@@ -193,12 +214,14 @@ fn keys() -> (Keypair, Keypair) {
 #[test]
 fn both_sides_learn_each_other_and_share_a_channel() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, Some(server_key.public), CHUNK);
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, Some(server_key.public), CLIENT_LIMITS);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     let out = run(&mut client, &mut server, None, accept);
     let (mut c, mut s) = (out.client.done(), out.server.done());
     assert_eq!(c.peer_key, server_key.public);
     assert_eq!(s.peer_key, device.public);
+    assert_eq!(c.peer_limits, SERVER_LIMITS);
+    assert_eq!(s.peer_limits, CLIENT_LIMITS);
     assert_eq!(
         (c.payload.as_slice(), s.payload.as_slice()),
         (&b"welcome"[..], &b"welcome"[..])
@@ -225,16 +248,19 @@ fn the_wire_starts_with_the_version_lines_and_the_three_noise_messages() {
         .collect();
     // Noise XX sizes: e = 32; e, ee, s, es = 32 + (32 + 16) + 16; s, se = (32 + 16) + 16.
     // Auth: 8-byte header + code + payload + 16-byte tag.
+    // Settings: 8-byte header + 12-byte Limits + 16-byte tag.
     assert_eq!(
         shape,
         vec![
-            (true, Some("TEST 1"), 6),
+            (true, Some("TEST 1 t2"), 9),
             (false, Some("PROTOCOL_ACCEPTED"), 17),
             (true, None, 32),
             (false, None, 96),
             (true, None, 64),
             (true, None, 8 + 1 + 2 + 16),
             (false, None, 8 + 1 + 7 + 16),
+            (false, None, 8 + 12 + 16),
+            (true, None, 8 + 12 + 16),
         ]
     );
 }
@@ -242,10 +268,10 @@ fn the_wire_starts_with_the_version_lines_and_the_three_noise_messages() {
 #[test]
 fn another_version_or_name_is_refused_with_the_server_version() {
     let (device, server_key) = keys();
-    // (client name, client version): the server speaks "TEST 1".
+    // (client name, client version): the server speaks "TEST 1 t2".
     for (name, version) in [("TEST", "2"), ("OTHER", "1")] {
-        let mut client = ClientSetup::new(name, version, &device, None, CHUNK);
-        let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+        let mut client = ClientSetup::new(name, version, &device, None, CLIENT_LIMITS);
+        let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
         let out = run(&mut client, &mut server, None, accept);
         let mismatch = SetupError::VersionMismatch {
             client: version.into(),
@@ -261,11 +287,39 @@ fn another_version_or_name_is_refused_with_the_server_version() {
 }
 
 #[test]
+fn version_line_without_t2_or_wrong_token_is_version_mismatch() {
+    let server_key = keys().1;
+    for bad in ["TEST 1", "TEST 1 t1", "TEST 1 t3", "TEST 1 t2 extra"] {
+        let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
+        assert!(matches!(server.next_step(), Ok(ServerNext::Receive)));
+        server
+            .on_message(LinkMessage::Text(bad.into()))
+            .expect("queued reject");
+        assert_eq!(
+            server.next_step().ok().and_then(|n| match n {
+                ServerNext::Send(m) => Some(m),
+                _ => None,
+            }),
+            Some(LinkMessage::Text("PROTOCOL_REJECTED 1".into())),
+            "bad line: {bad:?}"
+        );
+        assert_eq!(
+            server.next_step().err(),
+            Some(SetupError::VersionMismatch {
+                client: "1".into(),
+                server: "1".into(),
+            }),
+            "bad line: {bad:?}"
+        );
+    }
+}
+
+#[test]
 fn a_server_with_another_key_is_refused_after_the_noise_handshake() {
     let (device, server_key) = keys();
     let pinned = Keypair::generate().expect("test key").public;
-    let mut client = ClientSetup::new("TEST", "1", &device, Some(pinned), CHUNK);
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, Some(pinned), CLIENT_LIMITS);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     let out = run(&mut client, &mut server, None, accept);
     assert_eq!(
         out.client.error(),
@@ -332,16 +386,21 @@ fn asking_for_credentials_twice_is_a_rejection() {
 #[test]
 fn a_hello_must_fit_one_chunk_with_its_code() {
     let (device, server_key) = keys();
-    for (chunk, fits) in [(3, true), (2, false)] {
-        let mut client = ClientSetup::new("TEST", "1", &device, None, chunk);
-        let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
-        let out = run(&mut client, &mut server, None, accept);
+    let small = Limits {
+        max_chunk: 64,
+        ..CLIENT_LIMITS
+    };
+    for (len, fits) in [(63, true), (64, false)] {
+        let mut client = ClientSetup::new("TEST", "1", &device, None, small);
+        let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
+        let hello = vec![b'h'; len];
+        let out = run_with_hello(&mut client, &mut server, &hello, None, accept);
         if fits {
             out.client.done();
         } else {
             assert_eq!(
                 out.client.error(),
-                SetupError::Failed(Error::TooLarge { max: 2 })
+                SetupError::Failed(Error::TooLarge { max: 64 })
             );
         }
     }
@@ -350,7 +409,7 @@ fn a_hello_must_fit_one_chunk_with_its_code() {
 #[test]
 fn a_message_of_the_wrong_kind_or_an_unknown_reply_fails() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
     assert!(matches!(client.next_step(), Ok(ClientNext::Send(_))));
     assert_eq!(
         client.on_message(LinkMessage::Binary(vec![1])),
@@ -358,17 +417,17 @@ fn a_message_of_the_wrong_kind_or_an_unknown_reply_fails() {
             "expected text message".into()
         )))
     );
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
     assert_eq!(
         client.on_message(LinkMessage::Text("HELLO?".into())),
         Err(SetupError::Failed(Error::Handshake(
             "unexpected reply \"HELLO?\"".into()
         )))
     );
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     assert!(matches!(server.next_step(), Ok(ServerNext::Receive)));
     assert_eq!(
-        server.on_message(LinkMessage::Text("TEST 1".into())),
+        server.on_message(LinkMessage::Text("TEST 1 t2".into())),
         Ok(())
     );
     assert!(matches!(server.next_step(), Ok(ServerNext::Send(_))));
@@ -383,12 +442,12 @@ fn a_message_of_the_wrong_kind_or_an_unknown_reply_fails() {
 #[test]
 fn calls_out_of_turn_end_the_setup() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
     assert_eq!(client.hello(b"hi"), Err(out_of_turn("hello")));
     assert_eq!(client.next_step().err(), Some(out_of_turn("next_step")));
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
     assert_eq!(client.credentials(None), Err(out_of_turn("credentials")));
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     assert_eq!(
         server.decide(AuthDecision::CredentialsRequired),
         Err(out_of_turn("decide"))
@@ -399,8 +458,8 @@ fn calls_out_of_turn_end_the_setup() {
 #[test]
 fn a_finished_setup_has_nothing_more_to_do() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     let out = run(&mut client, &mut server, None, accept);
     out.client.done();
     out.server.done();
@@ -412,8 +471,8 @@ fn a_finished_setup_has_nothing_more_to_do() {
 #[test]
 fn the_plain_test_channel_sends_keys_in_clear_text() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK).insecure_plain();
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK).insecure_plain();
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS).insecure_plain();
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS).insecure_plain();
     let out = run(&mut client, &mut server, None, accept);
     assert_eq!(out.client.done().peer_key, server_key.public);
     assert_eq!(out.server.done().peer_key, device.public);
@@ -457,8 +516,36 @@ pub(crate) fn sealed_chunk(
 #[test]
 fn an_auth_chunk_gives_its_code_and_payload() {
     let (mut tx, mut rx) = noise_channel();
-    let message = seal_auth(&mut tx, 7, b"abc", CHUNK).expect("fits");
+    let message = seal_auth(&mut tx, 7, b"abc", 1024).expect("fits");
     assert_eq!(open_auth(&mut rx, message), Ok((7, b"abc".to_vec())));
+}
+
+#[test]
+fn a_settings_chunk_round_trips_and_rejects_bad_chunks() {
+    let (mut tx, mut rx) = noise_channel();
+    let message = seal_settings(&mut tx, CLIENT_LIMITS).expect("seal");
+    assert_eq!(open_settings(&mut rx, message), Ok(CLIENT_LIMITS));
+
+    let close = sealed_chunk(&mut tx, ChunkKind::Close, true, &[0]);
+    assert_eq!(open_settings(&mut rx, close), Err(Error::Closed));
+
+    let ping = sealed_chunk(&mut tx, ChunkKind::Ping, true, &[0; 12]);
+    assert!(matches!(
+        open_settings(&mut rx, ping),
+        Err(Error::Protocol(_))
+    ));
+
+    let partial = sealed_chunk(&mut tx, ChunkKind::Settings, false, &CLIENT_LIMITS.encode());
+    assert!(matches!(
+        open_settings(&mut rx, partial),
+        Err(Error::Protocol(_))
+    ));
+
+    let short = sealed_chunk(&mut tx, ChunkKind::Settings, true, &[1, 2, 3]);
+    assert!(matches!(
+        open_settings(&mut rx, short),
+        Err(Error::Protocol(_))
+    ));
 }
 
 #[test]
@@ -488,8 +575,8 @@ fn only_a_whole_non_empty_auth_chunk_is_an_auth_message() {
 #[test]
 fn the_server_waits_for_the_hook_before_anything_else() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK);
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS);
     let out = run(&mut client, &mut server, None, |_, _| None);
     assert_eq!(out.asked, vec![(Asked::Hello, b"hi".to_vec())]);
     assert_eq!(
@@ -506,7 +593,7 @@ fn the_server_waits_for_the_hook_before_anything_else() {
 #[test]
 fn a_second_request_for_credentials_is_a_protocol_error() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK).insecure_plain();
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS).insecure_plain();
     let ask = || auth_chunk(server_code::CREDENTIALS_REQUIRED, b"");
     let replies = [
         LinkMessage::Text(PROTOCOL_ACCEPTED.into()),
@@ -543,14 +630,21 @@ fn auth_chunk(code: u8, payload: &[u8]) -> LinkMessage {
     LinkMessage::Binary(encode_chunk(&header, &body))
 }
 
+/// A `Settings` chunk as the plain test channel carries it.
+#[cfg(feature = "insecure-plain")]
+fn settings_chunk(payload: &[u8]) -> LinkMessage {
+    let header = ChunkHeader::new(ChunkKind::Settings, Priority::RealTime, 0, true);
+    LinkMessage::Binary(encode_chunk(&header, payload))
+}
+
 #[cfg(feature = "insecure-plain")]
 fn plain_run(
     credentials: Option<&[u8]>,
     hook: impl FnMut(Asked, &[u8]) -> Option<AuthDecision>,
 ) -> Run {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK).insecure_plain();
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK).insecure_plain();
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS).insecure_plain();
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS).insecure_plain();
     run(&mut client, &mut server, credentials, hook)
 }
 
@@ -571,6 +665,8 @@ fn the_auth_codes_on_the_wire_stay_as_shipped() {
             (false, auth_chunk(2, b"")),
             (true, auth_chunk(2, b"user:pass")),
             (false, auth_chunk(1, b"ok")),
+            (false, settings_chunk(&SERVER_LIMITS.encode())),
+            (true, settings_chunk(&CLIENT_LIMITS.encode())),
         ]
     );
     let out = plain_run(None, |_, _| {
@@ -583,11 +679,72 @@ fn the_auth_codes_on_the_wire_stay_as_shipped() {
 
 #[cfg(feature = "insecure-plain")]
 #[test]
+fn malformed_or_missing_settings_fails_the_setup() {
+    let (device, server_key) = keys();
+    let bad_settings = [
+        settings_chunk(&[1, 2, 3]),
+        settings_chunk(
+            &Limits {
+                max_chunk: 32,
+                max_message: 1024,
+                max_partial: 4,
+            }
+            .encode(),
+        ),
+        auth_chunk(client_code::HELLO, b"unexpected"),
+        LinkMessage::Text("not binary".into()),
+    ];
+    for bad in bad_settings {
+        let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS).insecure_plain();
+        for msg in [
+            LinkMessage::Text("TEST 1 t2".into()),
+            LinkMessage::Binary(device.public.as_bytes().to_vec()),
+            auth_chunk(client_code::HELLO, b"hi"),
+        ] {
+            server.on_message(msg).expect("step");
+            while let Ok(ServerNext::Send(_)) = server.next_step() {}
+        }
+        server
+            .decide(AuthDecision::Accepted {
+                payload: b"ok".to_vec(),
+            })
+            .expect("decide");
+        while let Ok(ServerNext::Send(_)) = server.next_step() {}
+        assert!(
+            matches!(server.on_message(bad.clone()), Err(SetupError::Failed(_))),
+            "server should reject {bad:?}"
+        );
+
+        let mut client =
+            ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS).insecure_plain();
+        for msg in [
+            LinkMessage::Text(PROTOCOL_ACCEPTED.into()),
+            LinkMessage::Binary(server_key.public.as_bytes().to_vec()),
+        ] {
+            while let Ok(ClientNext::Send(_)) = client.next_step() {}
+            client.on_message(msg).expect("step");
+        }
+        while let Ok(ClientNext::Send(_)) = client.next_step() {}
+        client.hello(b"hi").expect("hello");
+        while let Ok(ClientNext::Send(_)) = client.next_step() {}
+        client
+            .on_message(auth_chunk(server_code::ACCEPTED, b"ok"))
+            .expect("accepted");
+        while let Ok(ClientNext::Send(_)) = client.next_step() {}
+        assert!(
+            matches!(client.on_message(bad.clone()), Err(SetupError::Failed(_))),
+            "client should reject {bad:?}"
+        );
+    }
+}
+
+#[cfg(feature = "insecure-plain")]
+#[test]
 fn the_server_sends_its_key_before_it_refuses_a_bad_one() {
     let server_key = keys().1;
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK).insecure_plain();
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS).insecure_plain();
     server
-        .on_message(LinkMessage::Text("TEST 1".into()))
+        .on_message(LinkMessage::Text("TEST 1 t2".into()))
         .expect("version");
     assert!(matches!(server.next_step(), Ok(ServerNext::Send(_))));
     assert!(matches!(server.next_step(), Ok(ServerNext::Receive)));
@@ -603,9 +760,9 @@ fn the_server_sends_its_key_before_it_refuses_a_bad_one() {
 #[test]
 fn a_server_wants_a_hello_first_and_a_client_known_codes() {
     let (device, server_key) = keys();
-    let mut server = ServerSetup::new("TEST", "1", &server_key, CHUNK).insecure_plain();
+    let mut server = ServerSetup::new("TEST", "1", &server_key, SERVER_LIMITS).insecure_plain();
     for message in [
-        LinkMessage::Text("TEST 1".into()),
+        LinkMessage::Text("TEST 1 t2".into()),
         LinkMessage::Binary(device.public.as_bytes().to_vec()),
     ] {
         server.on_message(message).expect("setup");
@@ -617,7 +774,7 @@ fn a_server_wants_a_hello_first_and_a_client_known_codes() {
             "expected auth hello".into()
         )))
     );
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK).insecure_plain();
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS).insecure_plain();
     for message in [
         LinkMessage::Text(PROTOCOL_ACCEPTED.into()),
         LinkMessage::Binary(server_key.public.as_bytes().to_vec()),
@@ -638,11 +795,19 @@ fn a_server_wants_a_hello_first_and_a_client_known_codes() {
 #[test]
 fn a_decision_must_fit_one_chunk_with_its_code() {
     let (device, server_key) = keys();
-    let mut client = ClientSetup::new("TEST", "1", &device, None, CHUNK);
-    let mut server = ServerSetup::new("TEST", "1", &server_key, 7);
-    let out = run(&mut client, &mut server, None, accept);
+    let small = Limits {
+        max_chunk: 64,
+        ..SERVER_LIMITS
+    };
+    let mut client = ClientSetup::new("TEST", "1", &device, None, CLIENT_LIMITS);
+    let mut server = ServerSetup::new("TEST", "1", &server_key, small);
+    let out = run(&mut client, &mut server, None, |_, _| {
+        Some(AuthDecision::Accepted {
+            payload: vec![b'a'; 64],
+        })
+    });
     assert_eq!(
         out.server.error(),
-        SetupError::Failed(Error::TooLarge { max: 7 })
+        SetupError::Failed(Error::TooLarge { max: 64 })
     );
 }

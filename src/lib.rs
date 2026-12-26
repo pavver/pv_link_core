@@ -31,5 +31,5 @@ pub mod time;
 
 pub use crypto::{Keypair, PublicKey, fingerprint};
 pub use error::Error;
-pub use frame::{CloseReason, MAX_LINK_MESSAGE, Priority};
+pub use frame::{CloseReason, Limits, MAX_LINK_MESSAGE, Priority};
 pub use time::Timestamp;

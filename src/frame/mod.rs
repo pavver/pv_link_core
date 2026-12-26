@@ -11,6 +11,8 @@ pub use header::{
 };
 pub use reassembly::{Assembled, Reassembler};
 
+use crate::error::Error;
+use alloc::format;
 use alloc::vec::Vec;
 
 /// A logical message: what a sender queues and what reassembly hands back.
@@ -20,6 +22,64 @@ pub struct Message {
     pub priority: Priority,
     pub id: u32,
     pub payload: Vec<u8>,
+}
+
+/// Minimum allowed payload bytes per chunk advertised in `Settings`.
+pub const MIN_CHUNK_SIZE: u32 = 64;
+
+/// Receiver limits advertised in a `Settings` chunk during setup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Maximum payload bytes per chunk the receiver accepts.
+    pub max_chunk: u32,
+    /// Maximum logical message size in bytes the receiver accepts.
+    pub max_message: u32,
+    /// Maximum number of simultaneously incomplete messages the receiver accepts.
+    pub max_partial: u32,
+}
+
+impl Limits {
+    /// Wire size of an encoded `Limits` payload in bytes.
+    pub const ENCODED_LEN: usize = 12;
+
+    /// Encode the three limits as little-endian `u32` values.
+    pub fn encode(self) -> [u8; Self::ENCODED_LEN] {
+        let mut out = [0u8; Self::ENCODED_LEN];
+        out[0..4].copy_from_slice(&self.max_chunk.to_le_bytes());
+        out[4..8].copy_from_slice(&self.max_message.to_le_bytes());
+        out[8..12].copy_from_slice(&self.max_partial.to_le_bytes());
+        out
+    }
+
+    /// Decode and validate a 12-byte `Settings` payload.
+    pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
+        let raw: &[u8; Self::ENCODED_LEN] = bytes.try_into().map_err(|_| {
+            Error::Protocol(format!(
+                "invalid settings length: expected {}, got {}",
+                Self::ENCODED_LEN,
+                bytes.len()
+            ))
+        })?;
+        let max_chunk = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let max_message = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+        let max_partial = u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        if max_chunk < MIN_CHUNK_SIZE {
+            return Err(Error::Protocol(format!(
+                "settings max_chunk {max_chunk} below minimum {MIN_CHUNK_SIZE}"
+            )));
+        }
+        if max_message == 0 {
+            return Err(Error::Protocol("settings max_message must be > 0".into()));
+        }
+        if max_partial == 0 {
+            return Err(Error::Protocol("settings max_partial must be > 0".into()));
+        }
+        Ok(Self {
+            max_chunk,
+            max_message,
+            max_partial,
+        })
+    }
 }
 
 /// Noise transport messages are limited to 65535 bytes including the 16-byte AEAD tag.
@@ -147,5 +207,68 @@ mod tests {
         assert_eq!(DEFAULT_MAX_MESSAGE_SIZE, 4 * 1024 * 1024);
         assert_eq!(DEFAULT_FLOW_WINDOW, 512 * 1024);
         assert_eq!(DEFAULT_MAX_PARTIAL_MESSAGES, 64);
+    }
+
+    #[test]
+    fn limits_encode_and_decode_in_little_endian() -> Result<(), Error> {
+        let limits = Limits {
+            max_chunk: 2048,
+            max_message: 16 * 1024,
+            max_partial: 8,
+        };
+        let encoded = limits.encode();
+        assert_eq!(
+            encoded,
+            [
+                0x00, 0x08, 0x00, 0x00, // max_chunk = 2048
+                0x00, 0x40, 0x00, 0x00, // max_message = 16384
+                0x08, 0x00, 0x00, 0x00, // max_partial = 8
+            ]
+        );
+        assert_eq!(Limits::decode(&encoded)?, limits);
+
+        let min_valid = Limits {
+            max_chunk: MIN_CHUNK_SIZE,
+            max_message: 1,
+            max_partial: 1,
+        };
+        assert_eq!(Limits::decode(&min_valid.encode())?, min_valid);
+        Ok(())
+    }
+
+    #[test]
+    fn limits_decode_rejects_bad_length_and_invalid_values() {
+        assert!(matches!(Limits::decode(&[]), Err(Error::Protocol(_))));
+        assert!(matches!(Limits::decode(&[1; 11]), Err(Error::Protocol(_))));
+        assert!(matches!(Limits::decode(&[1; 13]), Err(Error::Protocol(_))));
+
+        let bad_cases = [
+            Limits {
+                max_chunk: 0,
+                max_message: 1024,
+                max_partial: 4,
+            },
+            Limits {
+                max_chunk: 63,
+                max_message: 1024,
+                max_partial: 4,
+            },
+            Limits {
+                max_chunk: 64,
+                max_message: 0,
+                max_partial: 4,
+            },
+            Limits {
+                max_chunk: 64,
+                max_message: 1024,
+                max_partial: 0,
+            },
+        ];
+        for bad in bad_cases {
+            assert!(
+                matches!(Limits::decode(&bad.encode()), Err(Error::Protocol(_))),
+                "{bad:?}"
+            );
+        }
     }
 }

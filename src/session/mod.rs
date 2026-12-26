@@ -9,7 +9,8 @@
 use crate::crypto::{RxCipher, TxCipher};
 use crate::error::Error;
 use crate::frame::{
-    Assembled, ChunkHeader, ChunkKind, CloseReason, Message, Priority, Reassembler, encode_chunk,
+    Assembled, ChunkHeader, ChunkKind, CloseReason, Limits, Message, Priority, Reassembler,
+    encode_chunk,
 };
 use crate::link::LinkMessage;
 use crate::mux::{Chunk, Mux, Push};
@@ -78,15 +79,25 @@ pub struct Session {
 }
 
 impl Session {
-    /// Start a session over an established channel at `now`.
-    pub fn new(tx: TxCipher, rx: RxCipher, config: SessionConfig, now: Timestamp) -> Self {
+    /// Start a session over an established channel at `now`, respecting `peer_limits` when sending.
+    pub fn new(
+        tx: TxCipher,
+        rx: RxCipher,
+        config: SessionConfig,
+        peer_limits: Limits,
+        now: Timestamp,
+    ) -> Self {
+        let send_chunk = config.chunk_size.min(peer_limits.max_chunk as usize);
+        let send_max_message = config
+            .max_message_size
+            .min(peer_limits.max_message as usize);
         Self {
             tx,
             rx,
             mux: Mux::new(
-                config.chunk_size,
+                send_chunk,
                 config.queue_capacity,
-                config.max_message_size,
+                send_max_message,
                 config.flow_window,
             ),
             reassembler: Reassembler::new(config.max_message_size, config.max_partial_messages),
@@ -287,6 +298,7 @@ impl Session {
                 Ok(())
             }
             ChunkKind::Auth => Err(Error::Protocol("auth chunk after authentication".into())),
+            ChunkKind::Settings => Err(Error::Protocol("settings chunk after setup".into())),
             ChunkKind::WindowUpdate => self.mux.release(window_update(payload)?, now),
             _ => self.on_data(header, payload),
         }
