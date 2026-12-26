@@ -418,3 +418,77 @@ fn a_control_frame_reaches_the_peer() {
         ))]
     );
 }
+
+#[test]
+fn a_normal_message_overtakes_queued_bulk_data() {
+    let mut cfg = config();
+    cfg.chunk_size = 16 * 1024;
+    cfg.max_message_size = 4 << 20;
+    cfg.queue_capacity = 512;
+    cfg.flow_window = 0;
+    let (mut client, mut server) = pair(cfg, cfg);
+
+    let bulk_size = 3 << 20; // 3 MiB = 192 chunks of 16 KiB
+    let bulk_chunks = bulk_size / cfg.chunk_size;
+    let bulk = msg(
+        ChunkKind::StreamItem,
+        Priority::Bulk,
+        1,
+        vec![0xAB; bulk_size],
+    );
+    assert_eq!(client.push(bulk.clone()), Ok(Push::Queued));
+
+    // Start sending the bulk message so it is already in flight.
+    let mut now = T0;
+    let first = client
+        .poll_transmit(now)
+        .expect("seal")
+        .expect("bulk chunk");
+    let Transmit::Chunk { bytes, .. } = first else {
+        panic!("expected data chunk");
+    };
+    server
+        .on_message(LinkMessage::Binary(bytes), now)
+        .expect("valid chunk");
+
+    let normal = msg(ChunkKind::Request, Priority::Normal, 2, b"urgent".to_vec());
+    assert_eq!(client.push(normal.clone()), Ok(Push::Queued));
+
+    // WFQ weights are RealTime 8 / Normal 4 / Stream 2 / Bulk 1.
+    // With only Bulk and Normal queued, at most `Priority::Bulk.weight()` (1) bulk chunk can go
+    // before Normal gets a turn, so a 1-chunk Normal message arrives within `Bulk.weight() + 1` (2) chunks.
+    let max_chunks_for_normal = Priority::Bulk.weight() + 1;
+    let mut chunks_after_normal = 0;
+    let mut normal_at = None;
+    let mut bulk_arrived = false;
+
+    while let Some(tx) = client.poll_transmit(now).expect("seal") {
+        now = now + Duration::from_millis(1);
+        let Transmit::Chunk { bytes, .. } = tx else {
+            panic!("expected data chunk");
+        };
+        server
+            .on_message(LinkMessage::Binary(bytes), now)
+            .expect("valid chunk");
+        chunks_after_normal += 1;
+
+        for ev in drain_events(&mut server) {
+            match ev {
+                Event::Message(m) if m == normal => {
+                    assert!(!bulk_arrived, "bulk arrived before normal");
+                    normal_at = Some(chunks_after_normal);
+                }
+                Event::Message(m) if m == bulk => bulk_arrived = true,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    }
+
+    let arrived_after = normal_at.expect("normal message never arrived");
+    assert!(
+        arrived_after <= max_chunks_for_normal,
+        "normal arrived after {arrived_after} chunks, expected <= {max_chunks_for_normal}"
+    );
+    assert!(arrived_after < bulk_chunks);
+    assert!(bulk_arrived);
+}
